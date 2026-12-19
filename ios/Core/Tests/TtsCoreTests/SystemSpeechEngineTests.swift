@@ -25,12 +25,23 @@ final class SystemSpeechEngineTests: XCTestCase, SpeechEngineDelegate {
         engine.speak(Speech(text: text, volume: 0), id: text)
     }
 
-    private struct TimedOut: Error { let events: [UtteranceEvent] }
+    private struct TimedOut: Error {
+        let line: UInt
+        let events: [UtteranceEvent]
+        let isSpeaking: Bool
+        let isPaused: Bool
+    }
 
-    private func wait(seconds: TimeInterval = 10, until isDone: @escaping () -> Bool) throws {
+    private func wait(
+        seconds: TimeInterval = 10, line: UInt = #line, until isDone: @escaping () -> Bool
+    ) throws {
         let deadline = Date() + seconds
         while !isDone() {
-            guard Date() < deadline else { throw TimedOut(events: events) }
+            guard Date() < deadline else {
+                throw TimedOut(
+                    line: line, events: events,
+                    isSpeaking: synthesizer.isSpeaking, isPaused: synthesizer.isPaused)
+            }
             pass(0.005)
         }
     }
@@ -43,7 +54,8 @@ final class SystemSpeechEngineTests: XCTestCase, SpeechEngineDelegate {
         say()
         engine.stop()
         try wait(seconds: 1) { self.events.last == .finish || self.events.last == .cancel }
-        XCTAssertFalse(synthesizer.isSpeaking)
+        // It can take a moment longer to say so itself.
+        try wait(seconds: 0.5) { !self.synthesizer.isSpeaking }
     }
 
     func testAnUtterancePausedRightAwayStaysPaused() throws {
