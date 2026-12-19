@@ -37,9 +37,16 @@ public final class SystemSpeechEngine: NSObject, SpeechEngine {
 
     public func stop() {
         isStopped = true
+        fallSilent(before: .now() + 1)
+    }
+
+    /// Asks more than once: told to stop right after the start, the synthesizer of macOS 26
+    /// says that it has finished and goes on speaking. Nobody else holds on to this engine
+    /// by then.
+    private func fallSilent(before deadline: DispatchTime) {
         synthesizer.stopSpeaking(at: .immediate)
-        // Nobody else holds on to it, and it may still have to be stopped again.
-        queue.asyncAfter(deadline: .now() + 1) { _ = self }
+        guard .now() < deadline else { return }
+        queue.asyncAfter(deadline: .now() + 0.05) { self.fallSilent(before: deadline) }
     }
 
     public func pause() {
