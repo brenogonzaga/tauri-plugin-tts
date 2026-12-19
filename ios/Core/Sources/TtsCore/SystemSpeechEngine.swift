@@ -7,7 +7,7 @@ import AVFoundation
 public final class SystemSpeechEngine: NSObject, SpeechEngine {
     public weak var delegate: SpeechEngineDelegate?
 
-    private let synthesizer: AVSpeechSynthesizer
+    private(set) var synthesizer = AVSpeechSynthesizer()
     private let queue: DispatchQueue
     private var ids = [ObjectIdentifier: String]()
 
@@ -17,9 +17,8 @@ public final class SystemSpeechEngine: NSObject, SpeechEngine {
     /// Told to pause, and has not confirmed it yet.
     private var isPausing = false
 
-    public init(queue: DispatchQueue, synthesizer: AVSpeechSynthesizer = AVSpeechSynthesizer()) {
+    public init(queue: DispatchQueue) {
         self.queue = queue
-        self.synthesizer = synthesizer
         super.init()
         synthesizer.delegate = self
     }
@@ -73,6 +72,14 @@ public final class SystemSpeechEngine: NSObject, SpeechEngine {
         queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.goOn() }
     }
 
+    /// One that was told to pause and ran out of words instead may never finish what it is
+    /// given next.
+    private func replaceSynthesizer() {
+        synthesizer.delegate = nil
+        synthesizer = AVSpeechSynthesizer()
+        synthesizer.delegate = self
+    }
+
     private func report(_ event: UtteranceEvent, _ utterance: AVSpeechUtterance) {
         queue.async { [self] in
             let key = ObjectIdentifier(utterance)
@@ -87,10 +94,13 @@ public final class SystemSpeechEngine: NSObject, SpeechEngine {
                 if isPausing { goOn() }
                 isPausing = false
             case .finish, .cancel:
+                ids[key] = nil
+                if ids.isEmpty {
+                    if isPausing { replaceSynthesizer() }
+                    isPaused = false
+                }
                 hasStarted = false
                 isPausing = false
-                ids[key] = nil
-                if ids.isEmpty { isPaused = false }
             case .resume:
                 // Not asked to: it does that by itself when a phone call ends.
                 if isPaused { return pauseAfterWord() }

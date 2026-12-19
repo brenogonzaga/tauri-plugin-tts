@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **iOS:** an utterance stopped or replaced right after `speak()` could go on for up to a second, with the speech synthesizer that came with macOS 26.
+- **iOS:** with that synthesizer, the utterance after one that was paused during its last word never ended.
 
 ## [0.3.0] - 2026-12-18
 

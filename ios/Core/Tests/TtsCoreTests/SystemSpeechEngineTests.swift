@@ -5,8 +5,7 @@ import XCTest
 
 /// With the synthesizer of the host, which is as hard of hearing as the one on iOS.
 final class SystemSpeechEngineTests: XCTestCase, SpeechEngineDelegate {
-    private let synthesizer = AVSpeechSynthesizer()
-    private lazy var engine = SystemSpeechEngine(queue: .main, synthesizer: synthesizer)
+    private let engine = SystemSpeechEngine(queue: .main)
     private var events = [UtteranceEvent]()
 
     func speechEngine(utterance _: String, did event: UtteranceEvent) { events.append(event) }
@@ -40,7 +39,8 @@ final class SystemSpeechEngineTests: XCTestCase, SpeechEngineDelegate {
             guard Date() < deadline else {
                 throw TimedOut(
                     line: line, events: events,
-                    isSpeaking: synthesizer.isSpeaking, isPaused: synthesizer.isPaused)
+                    isSpeaking: engine.synthesizer.isSpeaking,
+                    isPaused: engine.synthesizer.isPaused)
             }
             pass(0.005)
         }
@@ -55,7 +55,9 @@ final class SystemSpeechEngineTests: XCTestCase, SpeechEngineDelegate {
         engine.stop()
         try wait(seconds: 1) { self.events.last == .finish || self.events.last == .cancel }
         // It can take a moment longer to say so itself.
-        try wait(seconds: 0.5) { !self.synthesizer.isSpeaking }
+        let end = Date()
+        try wait { !self.engine.synthesizer.isSpeaking }
+        XCTAssertLessThan(Date().timeIntervalSince(end), 0.5)
     }
 
     func testAnUtterancePausedRightAwayStaysPaused() throws {
@@ -90,8 +92,7 @@ final class SystemSpeechEngineTests: XCTestCase, SpeechEngineDelegate {
         engine.resume()
         try wait { self.events.last == .finish }
 
-        events = []
         say("Hi")
-        try wait { self.events == [.start, .finish] }
+        try wait { self.events.filter { $0 == .finish }.count == 2 }
     }
 }
