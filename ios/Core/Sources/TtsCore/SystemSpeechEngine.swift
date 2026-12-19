@@ -11,11 +11,16 @@ public final class SystemSpeechEngine: NSObject, SpeechEngine {
     private let queue: DispatchQueue
     private var ids = [ObjectIdentifier: String]()
 
+    private enum Order { case pause, resume }
+
     private var hasStarted = false
     private var isStopped = false
+    /// What was asked for, while `isPaused` is what the synthesizer last said it is.
+    private var shouldPause = false
     private var isPaused = false
-    /// Told to pause, and has not confirmed it yet.
-    private var isPausing = false
+    /// What the synthesizer was told, and has not confirmed yet.
+    private var pending: Order?
+    private var hasBeenPaused = false
 
     public init(queue: DispatchQueue) {
         self.queue = queue
@@ -42,35 +47,45 @@ public final class SystemSpeechEngine: NSObject, SpeechEngine {
     }
 
     public func pause() {
-        isPaused = true
-        if hasStarted { pauseAfterWord() }
+        shouldPause = true
+        settle()
     }
 
     public func resume() {
-        isPaused = false
-        goOn()
+        shouldPause = false
+        settle()
     }
 
-    /// `.immediate` would go on speaking right after the start, while claiming to be paused.
-    private func pauseAfterWord() {
-        isPausing = true
-        synthesizer.pauseSpeaking(at: .word)
+    /// One order at a time: a pause and a resume that overlap can leave it silent for good.
+    private func settle() {
+        guard hasStarted, !isStopped, pending == nil, shouldPause != isPaused else { return }
+
+        if shouldPause {
+            pending = .pause
+            hasBeenPaused = true
+            // `.immediate` would go on speaking right after the start, while claiming to be
+            // paused.
+            synthesizer.pauseSpeaking(at: .word)
+        } else {
+            pending = .resume
+            goOn()
+        }
     }
 
-    /// It calls itself paused from the moment it is told to, but cannot go on before it really
-    /// is, at the end of the word.
+    /// It calls itself paused before it really is, at the end of the word, and cannot go on
+    /// until then.
     private func goOn() {
-        guard synthesizer.isPaused, !isPaused, !isStopped else { return }
+        guard pending == .resume, synthesizer.isPaused else { return }
         synthesizer.continueSpeaking()
         queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.goOn() }
     }
 
-    /// One that was told to pause and ran out of words instead may never finish what it is
-    /// given next.
+    /// One that was paused may never finish what it is given next.
     private func replaceSynthesizer() {
         synthesizer.delegate = nil
         synthesizer = AVSpeechSynthesizer()
         synthesizer.delegate = self
+        hasBeenPaused = false
     }
 
     private func report(_ event: UtteranceEvent, _ utterance: AVSpeechUtterance) {
@@ -82,21 +97,27 @@ public final class SystemSpeechEngine: NSObject, SpeechEngine {
             case .start:
                 hasStarted = true
                 if isStopped { synthesizer.stopSpeaking(at: .immediate) }
-                if isPaused { pauseAfterWord() }
+                settle()
             case .pause:
-                if isPausing { goOn() }
-                isPausing = false
+                let wasTold = pending == .pause
+                isPaused = true
+                pending = nil
+                // Otherwise it was the system, for a phone call, and not to be argued with.
+                if wasTold { settle() }
+            case .resume:
+                isPaused = false
+                pending = nil
+                // Not asked to: it does that by itself when a phone call ends.
+                if shouldPause { return settle() }
             case .finish, .cancel:
                 ids[key] = nil
-                if ids.isEmpty {
-                    if isPausing { replaceSynthesizer() }
-                    isPaused = false
-                }
                 hasStarted = false
-                isPausing = false
-            case .resume:
-                // Not asked to: it does that by itself when a phone call ends.
-                if isPaused { return pauseAfterWord() }
+                isPaused = false
+                pending = nil
+                if ids.isEmpty {
+                    shouldPause = false
+                    if hasBeenPaused { replaceSynthesizer() }
+                }
             }
             delegate?.speechEngine(utterance: id, did: event)
         }

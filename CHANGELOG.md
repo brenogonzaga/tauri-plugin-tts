@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **iOS:** with the speech synthesizer that came with macOS 26, the utterance after one that was paused during its last word never ended.
+- **iOS:** with the speech synthesizer that came with macOS 26, an utterance that was paused and resumed in quick succession, or the one after it, could fall silent without ever ending.
 
 ## [0.3.0] - 2026-12-18
 
