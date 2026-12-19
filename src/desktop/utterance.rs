@@ -1,58 +1,68 @@
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::fmt::Debug;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// In-flight utterance IDs, oldest first.
+/// The utterances handed to the engine that have not ended yet.
 ///
-/// A single slot cannot express this: under [`QueueMode::Add`] two utterances are in flight
-/// at once, and a lone slot made the first one's finish event report the second one's ID.
-///
-/// [`QueueMode::Add`]: crate::models::QueueMode::Add
+/// Backends disagree on what they report: AVFoundation announces a stopped utterance as
+/// cancelled and then as finished, others may report a whole stopped queue as one utterance.
+/// This is what turns that into exactly one terminal event per utterance.
 #[derive(Debug, Default)]
-pub struct UtteranceQueue(Mutex<VecDeque<String>>);
+pub struct Utterances {
+    ids: RandomState,
+    state: Mutex<State>,
+}
 
-impl UtteranceQueue {
-    pub fn push(&self, id: String) {
-        if let Ok(mut queue) = self.0.lock() {
-            queue.push_back(id);
+#[derive(Debug, Default)]
+struct State {
+    /// Oldest first.
+    in_flight: Vec<String>,
+    /// Began before [`Utterances::add`]: WinRT says so from inside its `speak`.
+    begun_early: Option<String>,
+}
+
+impl Utterances {
+    /// The public ID of an engine handle. Hashed because the handle is a memory address on
+    /// macOS.
+    pub fn id_of(&self, handle: &impl Debug) -> String {
+        format!("{:016x}", self.ids.hash_one(format!("{handle:?}")))
+    }
+
+    /// Returns whether the utterance has already begun.
+    pub fn add(&self, id: String) -> bool {
+        let mut state = self.state();
+        let begun = state.begun_early.take().as_ref() == Some(&id);
+        state.in_flight.push(id);
+        begun
+    }
+
+    /// Returns whether the utterance is known. One that was stopped before it began is not.
+    pub fn begin(&self, id: &str) -> bool {
+        let mut state = self.state();
+        let known = state.in_flight.iter().any(|known| known == id);
+        if !known {
+            state.begun_early = Some(id.to_string());
         }
+        known
     }
 
-    /// The utterance the engine is starting: the oldest one still in flight. Peeks, because
-    /// the utterance stays in flight until it ends or is stopped.
-    pub fn begin(&self) -> Option<String> {
-        self.0.lock().ok().and_then(|queue| queue.front().cloned())
-    }
-
-    /// The utterance the engine just ended or stopped, removed from the queue.
-    pub fn finish(&self) -> Option<String> {
-        self.0.lock().ok().and_then(|mut queue| queue.pop_front())
-    }
-
-    /// Drops an utterance the engine refused, so it is not popped later by another
-    /// utterance's callback and reported under the wrong ID.
-    pub fn forget(&self, id: &str) {
-        if let Ok(mut queue) = self.0.lock() {
-            if let Some(index) = queue.iter().rposition(|queued| queued == id) {
-                queue.remove(index);
-            }
-        }
+    /// Returns whether the utterance was still in flight, which is true once.
+    pub fn end(&self, id: &str) -> bool {
+        let mut state = self.state();
+        let index = state.in_flight.iter().position(|known| known == id);
+        index.map(|index| state.in_flight.remove(index)).is_some()
     }
 
     pub fn drain(&self) -> Vec<String> {
-        self.0
-            .lock()
-            .map(|mut queue| queue.drain(..).collect())
-            .unwrap_or_default()
+        std::mem::take(&mut self.state().in_flight)
     }
 
-    /// Puts a drained batch back at the front, oldest first, when the stop it was draining
-    /// for never happened.
-    pub fn restore(&self, ids: Vec<String>) {
-        if let Ok(mut queue) = self.0.lock() {
-            for id in ids.into_iter().rev() {
-                queue.push_front(id);
-            }
-        }
+    pub fn is_empty(&self) -> bool {
+        self.state().in_flight.is_empty()
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -60,85 +70,63 @@ impl UtteranceQueue {
 mod tests {
     use super::*;
 
-    fn queue_of(ids: &[&str]) -> UtteranceQueue {
-        let queue = UtteranceQueue::default();
+    fn speaking(ids: &[&str]) -> Utterances {
+        let utterances = Utterances::default();
         for id in ids {
-            queue.push((*id).into());
+            assert!(!utterances.add((*id).into()));
         }
-        queue
-    }
-
-    /// With a single slot, A's completion was reported under B's ID and B then finished
-    /// twice, so a caller awaiting finish{A} waited forever.
-    #[test]
-    fn queued_utterances_finish_under_their_own_ids() {
-        let queue = queue_of(&["A"]);
-        assert_eq!(queue.begin().as_deref(), Some("A"));
-
-        queue.push("B".into());
-        assert_eq!(queue.finish().as_deref(), Some("A"));
-        assert_eq!(queue.begin().as_deref(), Some("B"));
-        assert_eq!(queue.finish().as_deref(), Some("B"));
-        assert_eq!(queue.finish(), None);
-    }
-
-    /// Under `flush` the stop callback for the outgoing utterance can land on either side of
-    /// the replacement being enqueued. Both orders must cancel the one that was replaced.
-    #[test]
-    fn a_flushed_utterance_is_cancelled_under_its_own_id() {
-        for stop_fires_after_enqueue in [false, true] {
-            let queue = queue_of(&["A"]);
-            queue.begin();
-
-            if stop_fires_after_enqueue {
-                queue.push("B".into());
-                assert_eq!(queue.finish().as_deref(), Some("A"));
-            } else {
-                assert_eq!(queue.finish().as_deref(), Some("A"));
-                queue.push("B".into());
-            }
-
-            assert_eq!(queue.begin().as_deref(), Some("B"));
-        }
-    }
-
-    /// `stop` drains first so each pending utterance is cancelled exactly once under its own
-    /// ID; the engine callback then finds an empty queue and stays quiet.
-    #[test]
-    fn draining_reports_every_pending_utterance_once() {
-        let queue = queue_of(&["A", "B"]);
-
-        assert_eq!(queue.drain(), ["A", "B"]);
-        assert_eq!(queue.finish(), None);
-        assert!(queue.drain().is_empty());
+        utterances
     }
 
     #[test]
-    fn a_failed_stop_puts_the_utterances_back_in_order() {
-        let queue = queue_of(&["A", "B"]);
+    fn an_id_is_stable_distinct_and_hides_the_handle() {
+        let utterances = Utterances::default();
+        let id = utterances.id_of(&7);
 
-        let drained = queue.drain();
-        queue.restore(drained);
-
-        assert_eq!(queue.finish().as_deref(), Some("A"));
-        assert_eq!(queue.finish().as_deref(), Some("B"));
-        assert_eq!(queue.finish(), None);
+        assert_eq!(id, utterances.id_of(&7));
+        assert_ne!(id, utterances.id_of(&8));
+        assert_ne!(id, Utterances::default().id_of(&7));
+        assert_eq!(id.len(), 16);
     }
 
     #[test]
-    fn a_refused_utterance_leaves_nothing_behind() {
-        let queue = queue_of(&["A", "B"]);
-        queue.forget("B");
+    fn queued_utterances_end_under_their_own_ids() {
+        let utterances = speaking(&["A", "B"]);
 
-        assert_eq!(queue.finish().as_deref(), Some("A"));
-        assert_eq!(queue.finish(), None);
+        assert!(utterances.begin("A"));
+        assert!(utterances.end("A"));
+        assert!(utterances.begin("B"));
+        assert!(utterances.end("B"));
+        assert!(utterances.is_empty());
+    }
+
+    /// AVFoundation reports a stopped utterance as cancelled and as finished.
+    #[test]
+    fn an_utterance_ends_once() {
+        let utterances = speaking(&["A", "B"]);
+
+        assert!(utterances.end("A"));
+        assert!(!utterances.end("A"));
+        assert!(utterances.end("B"));
     }
 
     #[test]
-    fn forgetting_an_unknown_id_is_a_no_op() {
-        let queue = queue_of(&["A"]);
-        queue.forget("Z");
+    fn a_stopped_utterance_neither_begins_nor_ends() {
+        let utterances = speaking(&["A", "B"]);
+        assert_eq!(utterances.drain(), ["A", "B"]);
 
-        assert_eq!(queue.finish().as_deref(), Some("A"));
+        assert!(!utterances.begin("A"));
+        assert!(!utterances.end("A"));
+        assert!(!utterances.add("C".into()));
+        assert!(utterances.begin("C"));
+    }
+
+    #[test]
+    fn an_utterance_can_begin_before_it_is_added() {
+        let utterances = Utterances::default();
+
+        assert!(!utterances.begin("A"));
+        assert!(utterances.add("A".into()));
+        assert!(!utterances.add("B".into()));
     }
 }

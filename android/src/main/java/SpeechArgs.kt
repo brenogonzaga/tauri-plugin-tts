@@ -3,6 +3,8 @@ package com.tts
 import app.tauri.annotation.InvokeArg
 import app.tauri.plugin.Channel
 
+// The Rust side has validated all of these: it is the only caller.
+
 @InvokeArg
 class SpeakArgs {
     var text: String = ""
@@ -13,18 +15,15 @@ class SpeakArgs {
     var volume: Float = 1.0f
     var queueMode: String = "flush"
 
-    /** Returns the reason this request cannot be spoken, or null. */
-    fun validate(): String? =
-        Validation.text(text)
-            ?: voiceId?.let(Validation::voiceId)
-            ?: language?.let(Validation::language)
-
-    /** The engine treats "default" and blank as "no selection". */
-    fun requestedVoiceId(): String? = voiceId?.takeIf { it != "default" && it.isNotBlank() }
-
-    fun requestedLanguage(): String? = language?.takeIf { it != "default" && it.isNotBlank() }
-
-    fun flushes(): Boolean = !queueMode.equals("add", ignoreCase = true)
+    fun toSpeech() = Speech(
+        text = text,
+        voiceId = voiceId,
+        language = language,
+        rate = rate,
+        pitch = pitch,
+        volume = volume,
+        isQueued = queueMode == "add",
+    )
 }
 
 @InvokeArg
@@ -35,15 +34,9 @@ class GetVoicesArgs {
 @InvokeArg
 class PreviewVoiceArgs {
     var voiceId: String = ""
-    var text: String? = null
+    var text: String = ""
 
-    fun sampleText(): String = text ?: DEFAULT_SAMPLE_TEXT
-
-    fun validate(): String? = Validation.voiceId(voiceId) ?: text?.let(Validation::text)
-
-    private companion object {
-        const val DEFAULT_SAMPLE_TEXT = "Hello! This is a sample of how this voice sounds."
-    }
+    fun toSpeech() = Speech(text = text, voiceId = voiceId, needsExactVoice = true)
 }
 
 @InvokeArg

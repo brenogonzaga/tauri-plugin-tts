@@ -1,4 +1,6 @@
 use serde::{ser::Serializer, Serialize};
+#[cfg(mobile)]
+use tauri::plugin::mobile::PluginInvokeError;
 
 use crate::validation::ValidationError;
 
@@ -11,7 +13,7 @@ pub enum Error {
 
     #[cfg(mobile)]
     #[error(transparent)]
-    PluginInvoke(#[from] tauri::plugin::mobile::PluginInvokeError),
+    PluginInvoke(#[from] PluginInvokeError),
 
     #[cfg(desktop)]
     #[error("TTS error: {0}")]
@@ -28,17 +30,37 @@ pub enum Error {
 }
 
 impl Error {
-    pub fn code(&self) -> &'static str {
+    /// Stable, machine-readable tag for this error. The message is free to change.
+    pub fn code(&self) -> &str {
         match self {
             Error::Io(_) => "IO_ERROR",
             #[cfg(mobile)]
-            Error::PluginInvoke(_) => "PLUGIN_INVOKE_ERROR",
+            Error::PluginInvoke(inner) => native_code(inner).unwrap_or("PLUGIN_INVOKE_ERROR"),
             #[cfg(desktop)]
             Error::Tts(_) => "TTS_ENGINE_ERROR",
             Error::MutexPoisoned => "MUTEX_POISONED",
             Error::Validation(e) => e.code(),
             Error::OperationFailed(_) => "OPERATION_FAILED",
         }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            #[cfg(mobile)]
+            Error::PluginInvoke(PluginInvokeError::InvokeRejected(response)) => {
+                response.message.clone().unwrap_or_else(|| self.to_string())
+            }
+            _ => self.to_string(),
+        }
+    }
+}
+
+/// The `code` the Kotlin or Swift side attached to its rejection, if any.
+#[cfg(mobile)]
+fn native_code(error: &PluginInvokeError) -> Option<&str> {
+    match error {
+        PluginInvokeError::InvokeRejected(response) => response.code.as_deref(),
+        _ => None,
     }
 }
 
@@ -51,7 +73,7 @@ impl Serialize for Error {
 
         let mut state = serializer.serialize_struct("Error", 2)?;
         state.serialize_field("code", self.code())?;
-        state.serialize_field("message", &self.to_string())?;
+        state.serialize_field("message", &self.message())?;
         state.end()
     }
 }

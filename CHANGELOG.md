@@ -5,6 +5,67 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-18
+
+The desktop, iOS and Android implementations now follow one contract: an utterance starts at most once, ends exactly once, and both events carry the ID `speak()` returned.
+
+### Changed
+
+- **Breaking: utterance IDs** are opaque strings that are unique across sessions. They used to contain a timestamp or a pointer.
+- **Breaking: rejections on mobile carry the codes of the desktop**: `OPERATION_FAILED` and `TTS_ENGINE_ERROR` instead of `PLUGIN_INVOKE_ERROR` with the code inside the message.
+- **Breaking in TypeScript:** `warning`, `utteranceId` and `reason` are absent instead of possibly `null`.
+- A missing `voiceId` is replaced by a voice of `language`, when the request has one, before falling back to the default voice. The `warning` names the voice that speaks.
+- `isSpeaking()` is `true` from the moment `speak()` is accepted to the end of the last utterance.
+- `speak()`, `stop()`, `previewVoice()`, `pauseSpeaking()` and `resumeSpeaking()` take effect in the order they were called, awaited or not.
+- A blank or `"default"` `voiceId` or `language` means none.
+- **iOS:** the audio session is held only while speaking. The plugin used to take it when the app started, which lowered the music of other apps for good.
+- **iOS:** the pause after unplugging headphones is one `speech:pause` with a `reason` and an `id`, instead of two events.
+- **Android:** unplugging headphones stops the speech, as a phone call does.
+
+### Added
+
+- `speech:cancel` carries `interrupted` on iOS too.
+- `Tts` is exported from Rust, to name the type behind `TtsExt::tts()`.
+
+### Fixed
+
+#### All platforms
+
+- The `fi` filter also returned the Filipino voices, `fil-PH`, and `en_US` did not match `en-US`.
+- On mobile, events only arrived once the page had subscribed to one, and never in an app that listens from Rust.
+
+#### Desktop
+
+- macOS: an utterance that was replaced or stopped right after `speak()` was spoken to the end.
+- macOS: every `rate` above 2.0 sounded the same.
+- macOS: `language: "pt"` picked the first voice of any region instead of the one the user prefers.
+- A request without a voice was spoken with the voice of the previous one.
+- `speech:cancel` was missing for the utterances waiting in the queue, and came together with `speech:finish` on macOS.
+- `previewVoice()` with a missing voice claimed success.
+- A Rust listener that called the plugin from a `tts://` event deadlocked.
+
+#### iOS
+
+- `language: "en-US"` could be spoken by a novelty voice.
+- Stopped and replaced utterances reported `speech:finish`, and those waiting in the queue reported nothing.
+- Stopping, replacing or pausing right after `speak()` had no effect, and resuming right after a pause left the speech paused forever.
+- The end of a phone call resumed speech that the user had paused before it.
+- Release builds could fail to link with Xcode 27, which hides `@_cdecl` symbols that are not `public`.
+
+#### Android
+
+- Texts longer than 4,000 characters were refused. They are now handed to the engine in parts, as one utterance.
+- When the engine crashed or was updated while speaking, the utterance never ended. It now ends with `speech:error`, and the next one is spoken.
+- `isInitialized()` and `getVoices()` stayed empty after an engine was installed, until the app was restarted.
+- The first `speak()` blocked the main thread for seconds on devices with many voices.
+- With `continueInBackground: false`, a dialog on top of the app ended the speech. Now only leaving the screen does.
+- Recreating the activity, for example by changing the font size, shut the engine down.
+
+### Internal
+
+- The state machines of iOS and Android live apart from the system engines, with tests for both: `swift test` in `ios/Core`, and JVM and instrumented tests on Android.
+- The example was rewritten, and now shows the events, the queue, pausing and background behavior.
+
 ## [0.2.1] - 2026-09-08
 
 ### Fixed

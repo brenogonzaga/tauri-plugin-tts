@@ -2,11 +2,11 @@
 
 export type SpeakResponse = { success: boolean, 
 /**
- * Set when the requested voice or language was unavailable and the default was used.
- * Speech still happens.
+ * Set when the requested voice or language was unavailable. Another voice speaks then,
+ * except in `previewVoice`.
  */
-warning?: string | null, 
+warning?: string, 
 /**
  * Matches the `id` on this utterance's lifecycle events.
  */
-utteranceId?: string | null, };
+utteranceId?: string, };

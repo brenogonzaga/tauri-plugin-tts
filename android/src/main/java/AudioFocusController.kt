@@ -1,12 +1,17 @@
 package com.tts
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 
 /**
@@ -18,14 +23,24 @@ import android.util.Log
  * listener, which stops the very utterance it was granted for.
  */
 class AudioFocusController(
-    context: Context,
-    private val audioManager: AudioManager?,
-    private val onLoss: (permanent: Boolean, reason: String) -> Unit,
-) {
+    private val context: Context,
+    private val onLoss: (reason: String) -> Unit,
+) : AudioFocus {
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+
     private var request: AudioFocusRequest? = null
+    private var isHeld = false
 
     private val mediaSession = try {
-        MediaSession(context, "TtsPlugin").apply { setPlaybackState(stoppedState) }
+        MediaSession(context, "TtsPlugin").apply {
+            setCallback(
+                object : MediaSession.Callback() {
+                    override fun onStop() = onLoss("media_stop")
+                },
+                Handler(Looper.getMainLooper()),
+            )
+            setPlaybackState(stoppedState)
+        }
     } catch (e: Exception) {
         Log.e("TtsPlugin", "MediaSession unavailable", e)
         null
@@ -34,16 +49,22 @@ class AudioFocusController(
     private val listener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS ->
-                onLoss(true, "audio_focus_lost")
+                onLoss("audio_focus_lost")
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ->
-                onLoss(false, "audio_focus_transient_loss")
+                onLoss("audio_focus_transient_loss")
             // Ducking is an option, but speech at a lower volume is not worth hearing.
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ->
-                onLoss(false, "audio_focus_duck")
+                onLoss("audio_focus_duck")
         }
     }
 
-    fun request(): Boolean {
+    /** Headphones were unplugged; speaking on would let everybody hear it. */
+    private val outputLost = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) = onLoss("route_change")
+    }
+
+    override fun request() {
+        if (isHeld) return
         val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
                 .setAudioAttributes(speechAttributes)
@@ -60,15 +81,20 @@ class AudioFocusController(
             )
         }
 
-        val ok = granted == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        if (ok) {
+        isHeld = granted == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        if (isHeld) {
+            context.registerReceiver(
+                outputLost,
+                IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            )
             mediaSession?.isActive = true
             mediaSession?.setPlaybackState(playingState)
         }
-        return ok
     }
 
-    fun release() {
+    override fun release() {
+        if (isHeld) context.unregisterReceiver(outputLost)
+        isHeld = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             request?.let { audioManager?.abandonAudioFocusRequest(it) }
             request = null
@@ -79,10 +105,6 @@ class AudioFocusController(
 
         mediaSession?.setPlaybackState(stoppedState)
         mediaSession?.isActive = false
-    }
-
-    fun destroy() {
-        mediaSession?.release()
     }
 
     private companion object {

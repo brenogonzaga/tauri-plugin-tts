@@ -1,6 +1,7 @@
 package com.tts
 
 import android.speech.tts.TextToSpeech
+import android.speech.tts.Voice
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.After
@@ -12,86 +13,51 @@ import org.junit.runner.RunWith
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-/**
- * Covers the one piece that cannot run on the JVM: turning the platform's own
- * [android.speech.tts.Voice] into the [VoiceInfo] the rest of the plugin works with.
- *
- * Everything downstream of the mapping — filtering, fallbacks, ordering — is exercised by
- * the unit tests in `src/test`.
- */
+/** The voices Android really reports, turned into the [VoiceInfo] the plugin works with. */
 @RunWith(AndroidJUnit4::class)
 class VoiceMappingTest {
 
     private lateinit var engine: TextToSpeech
+    private lateinit var installed: List<Voice>
+    private val voices get() = installed.map(VoiceInfo::from)
 
     @Before
     fun initializeEngine() {
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
         val ready = CountDownLatch(1)
-
-        engine = TextToSpeech(context) { status ->
-            if (status == TextToSpeech.SUCCESS) ready.countDown()
+        engine = TextToSpeech(InstrumentationRegistry.getInstrumentation().targetContext) {
+            if (it == TextToSpeech.SUCCESS) ready.countDown()
         }
-
-        assertTrue(
-            "no usable TTS engine on this device",
-            ready.await(10, TimeUnit.SECONDS),
-        )
+        assertTrue("no speech engine on this device", ready.await(30, TimeUnit.SECONDS))
+        installed = engine.voices.orEmpty().toList()
+        assertTrue("the engine has no voices", installed.isNotEmpty())
     }
 
     @After
-    fun shutdownEngine() {
-        engine.shutdown()
-    }
+    fun shutdownEngine() = engine.shutdown()
 
     @Test
-    fun mappedVoicesKeepTheFieldsSelectionDependsOn() {
-        val voices = engine.voices.orEmpty().map { VoiceCatalog.from(it, engine) }
-        assertTrue("engine reported no voices", voices.isNotEmpty())
-
+    fun voicesKeepTheFieldsSelectionDependsOn() {
         for (voice in voices) {
             assertTrue("empty id", voice.id.isNotEmpty())
-            assertTrue("empty language tag for ${voice.id}", voice.languageTag.isNotEmpty())
-            assertTrue("no display name for ${voice.id}", voice.displayName().isNotEmpty())
+            assertTrue("no language for ${voice.id}", voice.languageTag.isNotEmpty())
+            assertTrue("no name for ${voice.id}", voice.displayName().isNotEmpty())
         }
     }
 
     @Test
-    fun idsMatchWhatTheEngineAcceptsBack() {
-        val voices = engine.voices.orEmpty().map { VoiceCatalog.from(it, engine) }
-        val listable = VoiceCatalog.listable(voices, null)
+    fun listedVoicesExistOnceAndLocalOnesComeFirst() {
+        val listed = VoiceCatalog.listable(voices, null)
 
-        for (voice in listable) {
-            val native = engine.voices.orEmpty().firstOrNull { it.name == voice.id }
-            assertTrue("id ${voice.id} does not resolve back to a voice", native != null)
-        }
+        assertTrue(installed.map { it.name }.containsAll(listed.map { it.id }))
+        assertEquals(listed.size, listed.distinctBy { it.id }.size)
+        assertEquals(listed.sortedBy { it.requiresNetwork }, listed)
     }
 
     @Test
-    fun listableIsASubsetOrderedLocalFirst() {
-        val voices = engine.voices.orEmpty().map { VoiceCatalog.from(it, engine) }
-        val listable = VoiceCatalog.listable(voices, null)
+    fun filteringByALanguageKeepsItsVoices() {
+        val sample = VoiceCatalog.listable(voices, null).first()
+        val matches = VoiceCatalog.listable(voices, sample.languageTag.substringBefore("-"))
 
-        assertTrue(listable.size <= voices.size)
-        assertEquals(listable.map { it.id }.distinct().size, listable.size)
-
-        val firstNetwork = listable.indexOfFirst { it.requiresNetwork }
-        if (firstNetwork >= 0) {
-            assertTrue(
-                "a local voice was sorted after a network one",
-                listable.drop(firstNetwork).all { it.requiresNetwork },
-            )
-        }
-    }
-
-    @Test
-    fun filteringByTheEnginesOwnLocaleReturnsThatVoice() {
-        val voices = engine.voices.orEmpty().map { VoiceCatalog.from(it, engine) }
-        val sample = VoiceCatalog.listable(voices, null).firstOrNull() ?: return
-
-        val language = sample.languageTag.substringBefore("-")
-        val matches = VoiceCatalog.listable(voices, language)
-
-        assertTrue("filtering by $language dropped its own voice", matches.contains(sample))
+        assertTrue(matches.contains(sample))
     }
 }

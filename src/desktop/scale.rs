@@ -28,8 +28,8 @@ mod tests {
     use super::*;
     use crate::validation::RATE_RANGE;
 
-    // Real backend ranges, from tts 0.26.
-    const AV_RATE: Range = (0.1, 0.5, 2.0);
+    // Real backend ranges.
+    const AV_RATE: Range = (0.1, 0.5, 1.0);
     const WINRT_RATE: Range = (0.5, 1.0, 6.0);
     const SPEECH_DISPATCHER_PITCH: Range = (-100.0, 0.0, 100.0);
 
@@ -49,7 +49,7 @@ mod tests {
 
     #[test]
     fn the_extremes_saturate_at_the_backend_bounds() {
-        assert_eq!(rate(RATE_RANGE.1, AV_RATE), 2.0);
+        assert_eq!(rate(RATE_RANGE.1, AV_RATE), 1.0);
         assert_eq!(rate(RATE_RANGE.0, AV_RATE), 0.1);
         assert_eq!(rate(99.0, WINRT_RATE), 6.0);
         assert_eq!(rate(0.0, WINRT_RATE), 0.5);

@@ -3,7 +3,6 @@ package com.tts
 import android.speech.tts.TextToSpeech
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -11,7 +10,6 @@ private fun voice(
     id: String,
     languageTag: String = "en-US",
     requiresNetwork: Boolean = false,
-    languageAvailable: Boolean = true,
     features: Set<String> = emptySet(),
 ) = VoiceInfo(
     id = id,
@@ -19,7 +17,6 @@ private fun voice(
     displayLanguage = "English",
     displayCountry = "United States",
     requiresNetwork = requiresNetwork,
-    languageAvailable = languageAvailable,
     features = features,
 )
 
@@ -29,26 +26,17 @@ private fun ptBr(id: String, requiresNetwork: Boolean = false) = VoiceInfo(
     displayLanguage = "Portuguese",
     displayCountry = "Brazil",
     requiresNetwork = requiresNetwork,
-    languageAvailable = true,
 )
 
 class VoiceUsabilityTest {
 
-    @Test
-    fun `network voices are always usable`() {
-        assertTrue(voice("v", requiresNetwork = true, languageAvailable = false).isUsable())
-    }
+    private val notInstalled = setOf(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
 
     @Test
-    fun `local voices need their language data`() {
+    fun `local voices need their data and network voices do not`() {
         assertTrue(voice("v").isUsable())
-        assertFalse(voice("v", languageAvailable = false).isUsable())
-    }
-
-    @Test
-    fun `voices flagged as not installed are excluded`() {
-        val flagged = voice("v", features = setOf(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED))
-        assertFalse(flagged.isUsable())
+        assertFalse(voice("v", features = notInstalled).isUsable())
+        assertTrue(voice("v", requiresNetwork = true, features = notInstalled).isUsable())
     }
 
     /** Google TTS routing stubs look local and high quality but speak silently. */
@@ -93,7 +81,6 @@ class VoiceUsabilityTest {
             displayLanguage = "Esperanto",
             displayCountry = "",
             requiresNetwork = false,
-            languageAvailable = true,
         )
 
         assertEquals("Esperanto · Vfl · Local", info.displayName())
@@ -126,9 +113,10 @@ class VoiceFilteringTest {
     fun `a filter matches bare and full locale tags`() {
         assertTrue(VoiceCatalog.languageMatches("pt-BR", "pt"))
         assertTrue(VoiceCatalog.languageMatches("pt-BR", "pt-BR"))
-        assertTrue(VoiceCatalog.languageMatches("pt-BR", "PT-br"))
+        assertTrue(VoiceCatalog.languageMatches("pt-BR", "PT_br"))
         assertFalse(VoiceCatalog.languageMatches("en-US", "pt"))
         assertFalse(VoiceCatalog.languageMatches("pt-BR", "pt-PT"))
+        assertFalse(VoiceCatalog.languageMatches("fil-PH", "fi"))
     }
 
     /** A substring match made a "US" filter return the en-US voices. */
@@ -148,7 +136,7 @@ class VoiceFilteringTest {
 
     @Test
     fun `unusable voices never reach the list`() {
-        val voices = listOf(voice("ok"), voice("missing", languageAvailable = false))
+        val voices = listOf(voice("ok"), voice("en-US-language"))
 
         assertEquals(listOf("ok"), VoiceCatalog.listable(voices, null).map { it.id })
     }
@@ -171,38 +159,50 @@ class VoiceFilteringTest {
     }
 }
 
-class VoiceFallbackTest {
+class VoiceChoiceTest {
 
-    @Test
-    fun `an unknown id falls back to a local voice in the same locale`() {
-        val voices = listOf(voice("pt-br-x-afs", "pt-BR"), voice("en-us-x-sfg", "en-US"))
+    private val installed = listOf(
+        voice("ja-jp-net", "ja-JP", requiresNetwork = true),
+        voice("pt-br-x-afs", "pt-BR"),
+        voice("en-us-x-sfg", "en-US"),
+        voice("en-US-language", "en-US"),
+    )
 
-        val fallback = VoiceCatalog.fallbackFor(voices, "pt-br-x-removed")
-        assertEquals("pt-br-x-afs", fallback?.id)
+    private fun choose(voiceId: String?, language: String? = null) =
+        VoiceCatalog.choose(installed, voiceId, language)
+
+    private fun assertSubstituted(id: String, selection: Selection) {
+        assertEquals(VoiceChoice.ById(id), selection.voice)
+        assertTrue(selection.warning!!.contains("using '$id' instead"))
     }
 
     @Test
-    fun `network voices are not used as a fallback`() {
-        val voices = listOf(voice("pt-br-net", "pt-BR", requiresNetwork = true))
-
-        assertNull(VoiceCatalog.fallbackFor(voices, "pt-br-x-removed"))
-    }
-
-    @Test
-    fun `no comparable voice means no fallback`() {
-        assertNull(VoiceCatalog.fallbackFor(listOf(voice("en-us-x", "en-US")), "ja-jp-x"))
-        assertNull(VoiceCatalog.fallbackFor(emptyList(), "pt-br-x"))
-    }
-
-    @Test
-    fun `the default voice is the first local one by locale`() {
-        val voices = listOf(
-            voice("pt", "pt-BR"),
-            voice("en", "en-US"),
-            voice("net", "ar-AE", requiresNetwork = true),
+    fun `an installed voice wins over the language`() {
+        assertEquals(
+            Selection(VoiceChoice.ById("pt-br-x-afs")),
+            choose("pt-br-x-afs", language = "en-US"),
         )
+    }
 
-        assertEquals("en", VoiceCatalog.defaultVoice(voices)?.id)
-        assertNull(VoiceCatalog.defaultVoice(emptyList()))
+    @Test
+    fun `without a voice the language decides and then the user's default`() {
+        assertEquals(Selection(VoiceChoice.ByLanguage("pt")), choose(null, language = "pt"))
+        assertEquals(Selection(VoiceChoice.Default), choose(null))
+    }
+
+    @Test
+    fun `a missing voice is replaced by a local one of the same language`() {
+        assertSubstituted("pt-br-x-afs", choose("pt-br-x-removed"))
+        assertSubstituted("pt-br-x-afs", choose("removed", language = "pt"))
+        assertSubstituted("en-us-x-sfg", choose("en-US-language"))
+    }
+
+    @Test
+    fun `without a comparable voice the default one speaks`() {
+        for (id in listOf("ja-jp-x", "no.such.voice", "")) {
+            val selection = choose(id)
+            assertEquals(VoiceChoice.Default, selection.voice)
+            assertTrue(selection.warning!!.contains("default voice"))
+        }
     }
 }

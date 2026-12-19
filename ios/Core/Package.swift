@@ -1,13 +1,12 @@
 // swift-tools-version:5.5
 import PackageDescription
 
-/// Platform-independent logic behind the iOS plugin: input rules, parameter scaling and
-/// voice selection. Kept free of UIKit, AVFoundation and Tauri so it builds — and is
-/// testable — on the host.
+/// Everything of the iOS plugin that needs neither Tauri nor UIKit, so it builds, and is
+/// tested, on the host: `swift test`.
 let package = Package(
     name: "TtsCore",
     platforms: [
-        .macOS(.v10_13),
+        .macOS(.v10_15),
         .iOS(.v13),
     ],
     products: [

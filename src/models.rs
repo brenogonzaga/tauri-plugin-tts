@@ -110,14 +110,14 @@ pub struct SetBackgroundBehaviorRequest {
 #[cfg_attr(feature = "ts-bindings", derive(TS))]
 #[cfg_attr(
     feature = "ts-bindings",
-    ts(export, export_to = "../guest-js/bindings/", optional_fields = nullable)
+    ts(export, export_to = "../guest-js/bindings/", optional_fields)
 )]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpeakResponse {
     pub success: bool,
-    /// Set when the requested voice or language was unavailable and the default was used.
-    /// Speech still happens.
+    /// Set when the requested voice or language was unavailable. Another voice speaks then,
+    /// except in `previewVoice`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     /// Matches the `id` on this utterance's lifecycle events.
@@ -173,7 +173,7 @@ pub struct IsInitializedResponse {
 #[cfg_attr(feature = "ts-bindings", derive(TS))]
 #[cfg_attr(
     feature = "ts-bindings",
-    ts(export, export_to = "../guest-js/bindings/", optional_fields = nullable)
+    ts(export, export_to = "../guest-js/bindings/", optional_fields)
 )]
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]

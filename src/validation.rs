@@ -63,17 +63,19 @@ pub struct ValidatedSpeakRequest {
 impl SpeakRequest {
     pub fn validate(&self) -> Result<ValidatedSpeakRequest> {
         validate_text(&self.text)?;
-        if let Some(language) = &self.language {
+        let language = named(&self.language);
+        if let Some(language) = &language {
             validate_language(language)?;
         }
-        if let Some(voice_id) = &self.voice_id {
+        let voice_id = named(&self.voice_id);
+        if let Some(voice_id) = &voice_id {
             validate_voice_id(voice_id)?;
         }
 
         Ok(ValidatedSpeakRequest {
             text: self.text.clone(),
-            language: self.language.clone(),
-            voice_id: self.voice_id.clone(),
+            language,
+            voice_id,
             rate: clamp(self.rate, RATE_RANGE),
             pitch: clamp(self.pitch, PITCH_RANGE),
             volume: clamp(self.volume, VOLUME_RANGE),
@@ -110,6 +112,13 @@ impl From<ValidatedSpeakRequest> for SpeakRequest {
             queue_mode: request.queue_mode,
         }
     }
+}
+
+/// What a form sends for "no choice" is no choice, not a voice that cannot be found.
+pub(crate) fn named(choice: &Option<String>) -> Option<String> {
+    choice
+        .clone()
+        .filter(|choice| !choice.trim().is_empty() && choice != "default")
 }
 
 fn clamp(value: f32, (min, max): (f32, f32)) -> f32 {
@@ -270,6 +279,19 @@ mod tests {
                 max: MAX_VOICE_ID_LENGTH,
             })
         );
+    }
+
+    #[test]
+    fn blank_and_default_mean_no_choice() {
+        for choice in ["", "  ", "default"] {
+            let mut request = speak("Hello");
+            request.language = Some(choice.into());
+            request.voice_id = Some(choice.into());
+
+            let validated = request.validate().unwrap();
+            assert_eq!((validated.language, validated.voice_id), (None, None));
+        }
+        assert_eq!(named(&Some("pt-BR".into())).as_deref(), Some("pt-BR"));
     }
 
     #[test]

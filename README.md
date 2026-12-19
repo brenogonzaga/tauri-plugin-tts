@@ -1,188 +1,307 @@
 # Tauri Plugin TTS (Text-to-Speech)
 
-Native Text-to-Speech for Tauri 2.x, delegating to the OS synthesiser: WinRT (Windows),
-AVSpeechSynthesizer (macOS/iOS), speech-dispatcher (Linux), TextToSpeech (Android).
+[![Crates.io](https://img.shields.io/crates/v/tauri-plugin-tts?style=flat-square&color=blue&logo=rust)](https://crates.io/crates/tauri-plugin-tts)
+[![npm](https://img.shields.io/npm/v/tauri-plugin-tts-api?style=flat-square&color=red&logo=npm)](https://www.npmjs.com/package/tauri-plugin-tts-api)
+[![Documentation](https://img.shields.io/docsrs/tauri-plugin-tts?style=flat-square&logo=docs.rs)](https://docs.rs/tauri-plugin-tts)
+[![Tauri 2.0](https://img.shields.io/badge/Tauri-2.x-24C8D8?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square)](./LICENSE)
 
-## Features
+Cross-platform native Text-to-Speech (TTS) plugin for Tauri 2.x using OS synthesizers: WinRT (Windows), `AVSpeechSynthesizer` (macOS/iOS), `speech-dispatcher` (Linux), and `TextToSpeech` (Android).
 
-- `speak()` with rate, pitch and volume normalised onto each backend's own scale
-- Voice enumeration, locale filtering and one-call preview
-- Queue mode: interrupt the current utterance or append to it
-- Speech lifecycle events, delivered identically on every platform
-- Typed errors with stable codes, raised from shared Rust validation
+---
 
-## Installation
+## 📑 Table of Contents
 
-```toml
-# src-tauri/Cargo.toml
-[dependencies]
-tauri-plugin-tts = "0.1"
-```
+- [Features](#-features)
+- [Installation](#-installation)
+- [Setup](#-setup)
+- [Usage](#-usage)
+- [API Reference](#-api-reference)
+- [Events](#-events)
+- [Error Handling](#-error-handling)
+- [Feature Support Matrix](#-feature-support-matrix)
+- [Troubleshooting](#-troubleshooting)
+- [Used By](#-used-by)
+- [License](#-license)
+
+---
+
+## ✨ Features
+
+- 🔊 **Native Voice Synthesis**: Speaks with the voices of the operating system, offline and without an API key.
+- 🎛️ **Normalized Controls**: One scale for rate, pitch, and volume, where `1.0` is the platform's normal.
+- 🗣️ **Voice Enumeration**: Discover installed voices, filter by locale, and preview samples.
+- 📋 **Utterance Queuing**: Choose between `flush` (interrupt) and `add` (queue sequentially).
+- 📡 **Lifecycle Events**: Every utterance starts once and ends once, under the ID `speak()` returned.
+- 📱 **Good Mobile Citizen**: Lowers the music of other apps while speaking, steps back for phone calls, and can continue in the background.
+
+---
+
+## 📦 Installation
 
 ```bash
+# Rust
+cargo add tauri-plugin-tts
+
+# JavaScript / TypeScript
 npm install tauri-plugin-tts-api
+# or: pnpm add / yarn add / bun add tauri-plugin-tts-api
 ```
 
-## Setup
+---
+
+## ⚙️ Setup
+
+### 1. Register Plugin in Rust
 
 ```rust
-tauri::Builder::default()
-    .plugin(tauri_plugin_tts::init())
-```
-
-```json
-// src-tauri/capabilities/default.json
-{ "permissions": ["tts:default"] }
-```
-
-Listing permissions individually instead? `tts:allow-register-listener` is the one that is
-easy to miss — without it `onSpeechEvent()` silently never fires on mobile.
-
-## Usage
-
-```typescript
-import { speak, stop, getVoices, previewVoice, onSpeechEvent } from "tauri-plugin-tts-api";
-
-await speak({ text: "Hello, world!" });
-
-await speak({
-  text: "Olá, mundo!",
-  language: "pt-BR",
-  rate: 0.8,   // 0.1–4.0, 1.0 = normal
-  pitch: 1.2,  // 0.5–2.0, 1.0 = normal
-  volume: 1.0, // 0.0–1.0
-});
-
-await speak({ text: "Queued after the current one", queueMode: "add" });
-await stop();
-
-const voices = await getVoices("pt");
-await previewVoice({ voiceId: voices[0].id });
-
-const unlisten = await onSpeechEvent("speech:finish", (e) => console.log(e.id));
-```
-
-Four rules that are not guessable from the signatures:
-
-- **`voiceId` beats `language`.** With only `language`, the first voice whose tag starts with
-  it is used.
-- **Filtering is by locale prefix, not substring.** `"pt"` and `"pt-BR"` both match a `pt-BR`
-  voice; `"BR"` matches nothing.
-- **`speak()` resolves when speech *starts*, not when it ends.** Listen for `speech:finish`.
-- **Utterance IDs only ever arrive on events**, never as a return value.
-
-### Waiting for the engine
-
-Mobile engines initialise asynchronously and `getVoices()` returns `[]` until they are ready,
-so poll `isInitialized()` until `voiceCount > 0` before populating a voice picker. On Android
-a `speak()` issued during that window is queued and flushed on init (rejected after 30 s), so
-speaking early works — only enumeration needs the wait.
-
-### Speech events
-
-| Platform | Emits |
-| -------- | ----- |
-| Desktop  | `speech:start`, `speech:finish`, `speech:cancel` |
-| Android  | the above plus `speech:error`, `speech:interrupted`, `speech:backgroundPause` |
-| iOS      | all of them, plus `speech:pause` / `speech:resume` |
-
-### Background behaviour (mobile)
-
-```typescript
-await setBackgroundBehavior({ continueInBackground: false });
-```
-
-Speech continues in the background by default; with `false` it stops when the app is
-backgrounded and emits `speech:backgroundPause`. iOS pauses and can resume; Android has no
-pause in its TTS API, so it stops and also emits `speech:cancel`. Desktop: no-op.
-
-**iOS needs the background mode declared, or the default silently fails** — without it the app
-is suspended and speech dies on leaving the foreground. The plugin logs a warning when it is
-missing. In `src-tauri/Info.plist`:
-
-```xml
-<key>UIBackgroundModes</key>
-<array><string>audio</string></array>
-```
-
-### Error handling
-
-Rejections are plain `{ code, message }` objects, not `Error` instances — `instanceof` will
-not work, use the guard:
-
-```typescript
-try {
-  await speak({ text: "" });
-} catch (e) {
-  if (isTtsError(e) && e.code === "EMPTY_TEXT") { /* … */ }
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_tts::init())
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
 }
 ```
 
-Codes: `EMPTY_TEXT`, `TEXT_TOO_LONG`, `VOICE_ID_TOO_LONG`, `INVALID_VOICE_ID`,
-`LANGUAGE_TOO_LONG`, `TTS_ENGINE_ERROR`, `PLUGIN_INVOKE_ERROR`, `OPERATION_FAILED`,
-`MUTEX_POISONED`, `IO_ERROR`.
+### 2. Configure Capabilities
 
-## API Reference
+Add the plugin permission to `src-tauri/capabilities/default.json`:
 
-| Function | Returns | Notes |
-| -------- | ------- | ----- |
-| `speak({ text, language?, voiceId?, rate?, pitch?, volume?, queueMode? })` | `void` | resolves when speech starts |
-| `stop()` | `void` | interrupts immediately |
-| `getVoices(language?)` | `Voice[]` | `Voice` is `{ id, name, language }`; filter is a locale prefix |
-| `isSpeaking()` | `boolean` | |
-| `isInitialized()` | `{ initialized, voiceCount }` | poll before `getVoices()` on mobile |
-| `previewVoice({ voiceId, text? })` | `void` | plays a sample at rate/pitch/volume 1.0 |
-| `pauseSpeaking()` / `resumeSpeaking()` | `{ success, reason? }` | iOS only; `success: false` elsewhere |
-| `setBackgroundBehavior({ continueInBackground })` | `void` | mobile only |
-| `onSpeechEvent(type, cb)` | `UnlistenFn` | |
-| `isTtsError(e)` | type guard | narrows `unknown` to `{ code, message }` |
-
-`text` is capped at 10,000 **bytes**, not characters — CJK and emoji fit proportionally fewer.
-`voiceId` is capped at 256 characters. Out-of-range `rate` / `pitch` / `volume` are clamped,
-not rejected.
-
-## Feature Support Matrix
-
-Rows omitted where every platform behaves the same: `speak`, `stop`, voice selection, queue
-mode, and rate/pitch/volume work everywhere.
-
-| | Windows | macOS | Linux | iOS | Android |
-| --- | --- | --- | --- | --- | --- |
-| Engine | WinRT | AVSpeechSynthesizer | speech-dispatcher | AVSpeechSynthesizer | TextToSpeech |
-| Pause / resume | — | — | — | ✅ | — |
-| Background behaviour | — | — | — | ✅ | ✅ |
-| `speech:error` event | — | — | — | ✅ | ✅ |
-
-## Troubleshooting
-
-**Linux: every call fails with "Speech Dispatcher not available"** — the daemon is missing.
-The plugin loads in a degraded state rather than aborting app startup, so `isInitialized()`
-reports `false` and each command returns the install hint:
-
-```bash
-sudo apt-get install speech-dispatcher   # Debian/Ubuntu
-sudo dnf install speech-dispatcher       # Fedora
-sudo pacman -S speech-dispatcher         # Arch
+```json
+{
+  "permissions": [
+    "core:default",
+    "tts:default"
+  ]
+}
 ```
 
-**`onSpeechEvent` never fires on mobile** — the capability is missing
-`tts:allow-register-listener`. Use `tts:default` or add it explicitly.
+### 3. iOS: Speaking in the Background
 
-**Android: no voices** — Settings → Accessibility → Text-to-Speech, install Google TTS, then
-download language data for your locale. Voices needing an uninstalled language pack are
-filtered out of `getVoices()`, so an empty list usually means nothing is downloaded.
+Speech ends when iOS suspends the app, unless it declares background audio. Add this to
+`src-tauri/Info.ios.plist`:
 
-**iOS: voices sound robotic** — Settings → Accessibility → Spoken Content → Voices, pick your
-language and download Enhanced Quality.
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>audio</string>
+    </array>
+</dict>
+</plist>
+```
 
-**Same rate/pitch sounds different per platform** — values are mapped onto each backend's own
-scale, but the engines themselves differ. Windows WinRT has coarse pitch control, and on Linux
-the result depends on the speech-dispatcher output module (espeak, festival, …).
+Android needs no setup.
 
-## Used By
+---
 
-See [USED_BY.md](./USED_BY.md) for projects using this plugin in production.
+## 💻 Usage
 
-## License
+```typescript
+import {
+  speak,
+  stop,
+  getVoices,
+  previewVoice,
+  onSpeechEvent,
+} from "tauri-plugin-tts-api";
 
-MIT
+// 1. Basic speech
+await speak({ text: "Hello, world!" });
+
+// 2. Custom rate, pitch, language, and queue mode
+await speak({
+  text: "Olá, mundo!",
+  language: "pt-BR",
+  rate: 1.0,   // 0.1 to 4.0 (1.0 = normal)
+  pitch: 1.1,  // 0.5 to 2.0 (1.0 = normal)
+  volume: 1.0, // 0.0 to 1.0
+  queueMode: "flush", // 'flush' (interrupt) | 'add' (queue)
+});
+
+// 3. Discover and preview voices
+const voices = await getVoices("en");
+if (voices.length > 0) {
+  const preview = await previewVoice({ voiceId: voices[0].id });
+  // A voice that is not installed stays silent
+  if (!preview.success) console.warn(preview.warning);
+}
+
+// 4. Know when it is done
+const unlisten = await onSpeechEvent("speech:finish", (e) => {
+  console.log("Finished utterance:", e.id);
+});
+```
+
+Calls take effect in the order they are made, whether or not you await them, so this reads
+the sentences one after the other:
+
+```typescript
+stop();
+for (const sentence of sentences) speak({ text: sentence, queueMode: "add" });
+```
+
+### Choosing a Voice
+
+An installed `voiceId` is always used. Otherwise a voice of `language` speaks, on Apple
+platforms and Android the one the user prefers for it, and without a `language` the
+system's default voice. When that is not what you asked for, speech still happens and the
+response says so:
+
+```typescript
+const { warning } = await speak({
+  text: "Olá!",
+  voiceId: settings.voiceId, // may have been uninstalled since it was saved
+  language: "pt-BR", // then another voice of this language speaks
+});
+if (warning) console.warn(warning);
+```
+
+---
+
+## 📚 API Reference
+
+| Function | Parameters | Return Type | Description |
+| :--- | :--- | :--- | :--- |
+| `speak(options)` | `SpeakOptions` | `Promise<SpeakResponse>` | Speaks a text. Resolves once the engine accepts the utterance, not when it ends. |
+| `stop()` | *none* | `Promise<void>` | Falls silent and empties the queue. |
+| `getVoices(language?)` | `string?` | `Promise<Voice[]>` | Returns the installed voices. `"pt"` matches both `pt-BR` and `pt-PT`. |
+| `previewVoice(options)` | `PreviewVoiceOptions` | `Promise<SpeakResponse>` | Speaks a sample at normal rate, pitch and volume, and never with another voice. |
+| `isSpeaking()` | *none* | `Promise<boolean>` | Returns `true` from an accepted `speak()` to the end of the last utterance, also while paused. |
+| `isInitialized()` | *none* | `Promise<{ initialized, voiceCount }>` | Tells whether there is a working engine. Android takes a moment to start it. |
+| `pauseSpeaking()` / `resumeSpeaking()` | *none* | `Promise<PauseResumeResponse>` | Pauses at the end of the word / goes on (*iOS only*). |
+| `setBackgroundBehavior(opts)` | `{ continueInBackground }` | `Promise<void>` | Whether to go on when the app leaves the screen, which is the default (*Mobile*). |
+| `onSpeechEvent(type, handler)` | `SpeechEventType, Function` | `Promise<UnlistenFn>` | Subscribes to an [event](#-events). |
+
+### `SpeakOptions`
+
+| Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `text` | `string` | *required* | Up to `MAX_TEXT_LENGTH` (10,000) UTF-8 bytes. |
+| `voiceId` | `string?` | — | An `id` from `getVoices()`. |
+| `language` | `string?` | — | A locale such as `pt-BR` or `pt`. See [Choosing a Voice](#choosing-a-voice). |
+| `rate` | `number?` | `1.0` | `0.1` – `4.0` |
+| `pitch` | `number?` | `1.0` | `0.5` – `2.0` |
+| `volume` | `number?` | `1.0` | `0.0` – `1.0`, relative to the volume of the device. |
+| `queueMode` | `"flush" \| "add"` | `"flush"` | Replaces everything being spoken or queued, or waits for it. |
+
+### `SpeakResponse`
+
+`speak()` and `previewVoice()` both resolve with:
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `success` | `boolean` | `false` when nothing will be spoken, which only happens in `previewVoice()` with a voice that is not installed. |
+| `warning` | `string?` | Set when another voice speaks than the one asked for, or none in `previewVoice()`. |
+| `utteranceId` | `string?` | The `id` in the events of this utterance. |
+
+### Rate, Pitch and Volume
+
+`1.0` is the normal of each platform, and the rest of the range is mapped onto the scale
+of its engine. Within a platform every step is audible; between platforms the same value
+does not sound exactly the same. Values out of range are clamped, and `NaN` counts as
+`1.0`.
+
+---
+
+## 📡 Events
+
+Subscribe with `onSpeechEvent(type, handler)`. Every event carries its `eventType`.
+
+| Event | When | Also Carries | Platforms |
+| :--- | :--- | :--- | :---: |
+| `speech:start` | An utterance is being spoken. | `id` | All |
+| `speech:finish` | It was spoken to the end. | `id` | All |
+| `speech:cancel` | It was stopped, or replaced by a `flush`. | `id`, `interrupted` on mobile: whether some of it was heard | All |
+| `speech:error` | The engine failed while speaking, or refused to. | `error`, `id` in the first case | All |
+| `speech:pause` | Speech paused. | `id`, `reason` when the system did it: `route_change`, `interruption_ended` | iOS |
+| `speech:resume` | Speech goes on. | `id` | iOS |
+| `speech:interrupted` | A phone call or another app took the audio away. | `reason` on Android | iOS, Android |
+| `speech:backgroundPause` | The app left the screen with `continueInBackground: false`. | `reason` | iOS, Android |
+
+An utterance ends with exactly one of `speech:finish`, `speech:cancel` or `speech:error`.
+One that is cancelled while it waits in the queue never started.
+
+When the system interferes, iOS pauses and Android, which cannot pause, stops:
+
+- **Interruption.** `speech:interrupted` is followed by `speech:pause` on iOS and by
+  `speech:cancel` on Android. iOS resumes by itself after most calls. When it does not, a
+  second `speech:pause` with the reason `interruption_ended` arrives: offer a button that
+  calls `resumeSpeaking()`.
+- **Unplugged headphones.** iOS pauses with the reason `route_change`, which Android sends
+  with `speech:interrupted`.
+- **Background.** `speech:backgroundPause` is followed by the same events.
+
+---
+
+## 🚨 Error Handling
+
+Rejected calls carry `{ code, message }`. The `code` is stable, the `message` is for logs.
+
+```typescript
+import { isTtsError, speak } from "tauri-plugin-tts-api";
+
+try {
+  await speak({ text });
+} catch (error) {
+  if (isTtsError(error) && error.code === "TEXT_TOO_LONG") {
+    // Split the text and use queueMode "add"
+  }
+}
+```
+
+| Code | Meaning |
+| :--- | :--- |
+| `EMPTY_TEXT` | There is no text. |
+| `TEXT_TOO_LONG` | It has more than `MAX_TEXT_LENGTH` bytes. |
+| `INVALID_VOICE_ID`, `VOICE_ID_TOO_LONG`, `LANGUAGE_TOO_LONG` | No voice or language looks like this. |
+| `OPERATION_FAILED` | There is no working engine, or the system does not hand out the audio. |
+| `TTS_ENGINE_ERROR` | The engine refused the request. |
+| `PLUGIN_INVOKE_ERROR`, `MUTEX_POISONED`, `IO_ERROR` | Internal failures. |
+
+---
+
+## 📊 Feature Support Matrix
+
+| Feature | Windows | macOS | Linux | iOS | Android |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Engine** | WinRT | `AVSpeechSynthesizer` | `speech-dispatcher` | `AVSpeechSynthesizer` | `TextToSpeech` |
+| Speak, stop, queue | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Voices, language filter, preview | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Rate, pitch, volume | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Lifecycle events | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Back to the default voice | ✅ | ✅ | ❌ ¹ | ✅ | ✅ |
+| Pause and resume | ❌ | ❌ | ❌ | ✅ | ❌ |
+| Background behavior, interruptions | — | — | — | ✅ | ✅ |
+
+¹ `speech-dispatcher` does not tell which voice is its default. A request without a
+`voiceId` or `language` stays with the voice of the previous one.
+
+`pauseSpeaking()` and `resumeSpeaking()` resolve with `success: false` and a `reason` where
+they are not supported.
+
+---
+
+## 🛠️ Troubleshooting
+
+- **Linux "Speech Dispatcher not available"**: Install the daemon with `sudo apt install speech-dispatcher` or `sudo dnf install speech-dispatcher`. The app starts without it, and `isInitialized()` reports `false`.
+- **Android "There is no working text-to-speech engine on this device"**: Install one, such as Speech Services by Google. The plugin looks again on the next call, without a restart.
+- **Android: a voice is missing**: Download it under **Settings → Accessibility → Text-to-speech output**. Only voices that can speak right now are listed. The ones named *Network* need a connection.
+- **iOS: speech stops when the screen locks**: Declare [background audio](#3-ios-speaking-in-the-background).
+- **iOS: some voices are missing**: The system only offers the ones downloaded under **Settings → Accessibility → Spoken Content → Voices**.
+- **A saved `voiceId` speaks in another voice**: It was uninstalled, or the ID comes from another device. See [Choosing a Voice](#choosing-a-voice).
+
+---
+
+## 🌍 Used By
+
+See [USED_BY.md](./USED_BY.md) for projects and organizations using this plugin in production.
+
+---
+
+## 📄 License
+
+MIT © [Breno Gonzaga](https://github.com/brenogonzaga)

@@ -1,286 +1,192 @@
-import AVFoundation
 import SwiftRs
 import Tauri
 import TtsCore
+import UIKit
 
-class TtsPlugin: Plugin, AVSpeechSynthesizerDelegate {
+/// Everything but parsing arguments happens on a queue of its own, in the order the commands
+/// arrive: the synthesizer and the audio session take their time to answer.
+class TtsPlugin: Plugin {
+    private let queue = DispatchQueue(label: "tauri-plugin-tts", qos: .userInitiated)
 
-    private let synthesizer = AVSpeechSynthesizer()
-    private let utterances = UtteranceRegistry()
-    private let events = SpeechEventRelay()
-    private let voices = VoiceProvider()
-    private lazy var audio = AudioSessionController(events: audioEvents())
-
+    private var channel: Channel?
     private var continueInBackground = true
-    private var wasInterrupted = false
 
-    /// AVFoundation's own rate bounds, which 1.0 is mapped onto.
-    private var rateRange: SpeechScale.Range {
-        SpeechScale.Range(
-            min: AVSpeechUtteranceMinimumSpeechRate,
-            normal: AVSpeechUtteranceDefaultSpeechRate,
-            max: AVSpeechUtteranceMaximumSpeechRate
-        )
-    }
+    private lazy var audio = AudioSessionController(events: audioEvents())
+    private lazy var speaker = Speaker(
+        makeEngine: { [queue] in SystemSpeechEngine(queue: queue) },
+        focus: audio,
+        emit: { [weak self] in self?.emit($0) }
+    )
 
-    override init() {
-        super.init()
-        synthesizer.delegate = self
-        audio.activate()
-    }
-
+    // MARK: - Commands
 
     @objc public func speak(_ invoke: Invoke) throws {
         let args = try invoke.parseArgs(SpeakArgs.self)
-        guard validated(args.validate, rejecting: invoke) else { return }
-        guard activatedSession(for: invoke) else { return }
-
-        if args.flushes && synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
-
-        let installed = voices.info()
-        let selected = VoiceCatalog.select(
-            installed,
-            voiceId: args.voiceId,
-            language: args.language
-        )
-
-        let utterance = AVSpeechUtterance(string: args.text)
-        // Falling back to the default voice is fine, but it has to be reported: a stale
-        // voiceId otherwise speaks in a different voice and still claims success.
-        let warning: String?
-        if let selected, let voice = voices.voice(withId: selected.id) {
-            utterance.voice = voice
-            warning = nil
-        } else {
-            warning = VoiceCatalog.unavailableWarning(
-                voiceId: args.voiceId,
-                language: args.language
+        queue.async { [self] in
+            let selection = VoiceCatalog.installed()
+                .select(voiceId: args.voiceId, language: args.language)
+            let speech = Speech(
+                text: args.text,
+                voiceId: selection.voiceId,
+                rate: args.rate,
+                pitch: args.pitch,
+                volume: args.volume
+            )
+            speak(
+                speech,
+                isQueued: args.queueMode == .add,
+                warning: selection.warning,
+                answering: invoke
             )
         }
-
-        utterance.rate = SpeechScale.anchoredAtNormal(
-            args.clampedRate,
-            userRange: SpeechLimits.rateRange,
-            range: rateRange
-        )
-        utterance.pitchMultiplier = args.clampedPitch
-        utterance.volume = args.clampedVolume
-
-        let id = utterances.register(utterance)
-        synthesizer.speak(utterance)
-
-        var response: [String: Any] = ["success": true, "utteranceId": id]
-        response["warning"] = warning
-        invoke.resolve(response)
     }
 
-    @objc public func stop(_ invoke: Invoke) throws {
-        synthesizer.stopSpeaking(at: .immediate)
-        invoke.resolve(["success": true])
+    /// Unlike `speak`, never in another voice: hearing this one is the point of the call.
+    @objc public func previewVoice(_ invoke: Invoke) throws {
+        let args = try invoke.parseArgs(PreviewVoiceArgs.self)
+        queue.async { [self] in
+            guard VoiceCatalog.installed().contains(args.voiceId) else {
+                return invoke.resolve(SpeakResponse(
+                    success: false,
+                    warning: "Voice '\(args.voiceId)' not found"
+                ))
+            }
+            let speech = Speech(text: args.text, voiceId: args.voiceId)
+            speak(speech, isQueued: false, warning: nil, answering: invoke)
+        }
+    }
+
+    @objc public func stop(_ invoke: Invoke) {
+        queue.async { [self] in
+            speaker.stop()
+            invoke.resolve(["success": true])
+        }
     }
 
     @objc public func getVoices(_ invoke: Invoke) throws {
         let args = try invoke.parseArgs(GetVoicesArgs.self)
-        let matching = VoiceCatalog.filter(voices.info(), language: args.language)
-
-        invoke.resolve([
-            "voices": matching.map {
-                ["id": $0.id, "name": $0.name, "language": $0.language]
-            }
-        ])
-    }
-
-    @objc public func isSpeaking(_ invoke: Invoke) throws {
-        invoke.resolve(["speaking": synthesizer.isSpeaking])
-    }
-
-    /// `AVSpeechSynthesizer` needs no asynchronous setup, so it is ready as soon as it exists.
-    @objc public func isInitialized(_ invoke: Invoke) throws {
-        invoke.resolve(["initialized": true, "voiceCount": voices.info().count])
-    }
-
-    @objc public func previewVoice(_ invoke: Invoke) throws {
-        let args = try invoke.parseArgs(PreviewVoiceArgs.self)
-        guard validated(args.validate, rejecting: invoke) else { return }
-        guard activatedSession(for: invoke) else { return }
-
-        // Unlike speak(), no fallback: hearing this exact voice is the point of the call.
-        guard let voice = voices.voice(withId: args.voiceId) else {
+        queue.async {
+            let voices = VoiceCatalog.installed().voices(speaking: args.language)
             invoke.resolve([
-                "success": false,
-                "warning": "Voice '\(args.voiceId)' not found",
+                "voices": voices.map { ["id": $0.id, "name": $0.name, "language": $0.language] }
             ])
-            return
         }
-
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
-
-        let utterance = AVSpeechUtterance(string: args.sampleText)
-        utterance.voice = voice
-        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-        utterance.pitchMultiplier = 1.0
-        utterance.volume = 1.0
-
-        let id = utterances.register(utterance)
-        synthesizer.speak(utterance)
-
-        invoke.resolve(["success": true, "utteranceId": id])
     }
 
-    @objc public func pauseSpeaking(_ invoke: Invoke) throws {
-        guard synthesizer.isSpeaking, !synthesizer.isPaused else {
-            let reason = synthesizer.isPaused ? "Already paused" : "Not speaking"
-            invoke.resolve(["success": false, "reason": reason])
-            return
+    @objc public func isSpeaking(_ invoke: Invoke) {
+        queue.async { [self] in
+            invoke.resolve(["speaking": speaker.isSpeaking])
         }
-
-        synthesizer.pauseSpeaking(at: .word)
-        invoke.resolve(["success": true])
     }
 
-    @objc public func resumeSpeaking(_ invoke: Invoke) throws {
-        guard synthesizer.isPaused else {
-            invoke.resolve(["success": false, "reason": "Not paused"])
-            return
+    /// The synthesizer needs no setup, so it is always ready.
+    @objc public func isInitialized(_ invoke: Invoke) {
+        queue.async {
+            let count = VoiceCatalog.installed().voices().count
+            invoke.resolve(["initialized": true, "voiceCount": count])
         }
+    }
 
-        synthesizer.continueSpeaking()
-        invoke.resolve(["success": true])
+    @objc public func pauseSpeaking(_ invoke: Invoke) {
+        answer(invoke) { speaker in speaker.pause() }
+    }
+
+    @objc public func resumeSpeaking(_ invoke: Invoke) {
+        answer(invoke) { speaker in try speaker.resume() }
     }
 
     @objc public func setBackgroundBehavior(_ invoke: Invoke) throws {
-        continueInBackground = try invoke.parseArgs(SetBackgroundBehaviorArgs.self)
-            .continueInBackground
-        invoke.resolve(["success": true])
+        let args = try invoke.parseArgs(SetBackgroundBehaviorArgs.self)
+        queue.async { [self] in
+            continueInBackground = args.continueInBackground
+            invoke.resolve(["success": true])
+        }
     }
 
     @objc public func setupEventRelay(_ invoke: Invoke) throws {
-        events.connect(try invoke.parseArgs(SetupEventRelayArgs.self).channel)
-        invoke.resolve()
+        let args = try invoke.parseArgs(SetupEventRelayArgs.self)
+        queue.async { [self] in
+            channel = args.channel
+            invoke.resolve()
+        }
     }
 
+    // MARK: -
 
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
-        events.emit(SpeechEventName.start, id: utterances.id(of: utterance))
+    private struct SpeakResponse: Encodable {
+        let success: Bool
+        var warning: String?
+        var utteranceId: String?
     }
 
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        events.emit(SpeechEventName.finish, id: utterances.release(utterance))
+    private func speak(
+        _ speech: Speech,
+        isQueued: Bool,
+        warning: String?,
+        answering invoke: Invoke
+    ) {
+        do {
+            let id = try speaker.speak(speech, isQueued: isQueued)
+            invoke.resolve(SpeakResponse(success: true, warning: warning, utteranceId: id))
+        } catch {
+            refuse(invoke, error)
+        }
     }
 
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        events.emit(SpeechEventName.cancel, id: utterances.release(utterance))
+    /// `action` returns why it has no effect, or nil.
+    private func answer(_ invoke: Invoke, _ action: @escaping (Speaker) throws -> String?) {
+        queue.async { [self] in
+            do {
+                if let reason = try action(speaker) {
+                    invoke.resolve(["success": false, "reason": reason])
+                } else {
+                    invoke.resolve(["success": true])
+                }
+            } catch {
+                refuse(invoke, error)
+            }
+        }
     }
 
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didPause utterance: AVSpeechUtterance) {
-        events.emit(SpeechEventName.pause, id: utterances.id(of: utterance))
+    /// All that can fail is the audio session, which a phone call for example holds on to.
+    private func refuse(_ invoke: Invoke, _ error: Error) {
+        let message = "The audio session is unavailable: \(error.localizedDescription)"
+        emit(SpeechEvent(.error, error: message))
+        invoke.reject(message, code: "OPERATION_FAILED")
     }
 
-    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didContinue utterance: AVSpeechUtterance) {
-        events.emit(SpeechEventName.resume, id: utterances.id(of: utterance))
+    private func emit(_ event: SpeechEvent) {
+        try? channel?.send(event)
     }
-
 
     private func audioEvents() -> AudioSessionController.Events {
-        AudioSessionController.Events(
-            interruptionBegan: { [weak self] in self?.handleInterruptionBegan() },
-            interruptionEnded: { [weak self] in self?.handleInterruptionEnded(shouldResume: $0) },
-            outputLost: { [weak self] in self?.handleOutputLost() },
-            enteredBackground: { [weak self] in self?.handleEnteredBackground() },
-            willTerminate: { [weak self] in self?.handleWillTerminate() }
+        func onQueue(_ action: @escaping (TtsPlugin) -> Void) {
+            queue.async { [weak self] in self.map(action) }
+        }
+        return AudioSessionController.Events(
+            interruptionBegan: { onQueue { $0.speaker.interruptionBegan() } },
+            interruptionEnded: { resume in
+                onQueue { $0.speaker.interruptionEnded(shouldResume: resume) }
+            },
+            outputLost: { onQueue { $0.speaker.outputLost() } },
+            enteredBackground: { onQueue { $0.enteredBackground() } }
         )
     }
 
-    private func handleInterruptionBegan() {
-        guard synthesizer.isSpeaking else { return }
+    private func enteredBackground() {
+        guard continueInBackground else { return speaker.enteredBackground() }
 
-        wasInterrupted = true
-        synthesizer.pauseSpeaking(at: .word)
-        events.emit(SpeechEventName.interrupted)
-    }
-
-    private func handleInterruptionEnded(shouldResume: Bool) {
-        defer { wasInterrupted = false }
-        guard wasInterrupted else { return }
-
-        guard shouldResume else {
-            // Speech stays paused indefinitely, so say so: otherwise the UI keeps reporting
-            // that it is speaking and no event ever arrives to correct it.
-            events.emit(SpeechEventName.pause, reason: SpeechEventReason.interruptionEnded)
-            return
-        }
-
-        do {
-            try audio.reactivate()
-            synthesizer.continueSpeaking()
-        } catch {
-            events.emit(
-                SpeechEventName.error,
-                error: "Could not resume after interruption: \(error.localizedDescription)"
-            )
-        }
-    }
-
-    private func handleOutputLost() {
-        guard synthesizer.isSpeaking else { return }
-
-        // Nothing resumes automatically, so the reason has to reach JS for the UI to offer it.
-        synthesizer.pauseSpeaking(at: .word)
-        events.emit(SpeechEventName.pause, reason: SpeechEventReason.routeChange)
-    }
-
-    private func handleEnteredBackground() {
-        guard synthesizer.isSpeaking, !synthesizer.isPaused else { return }
-
-        guard continueInBackground else {
-            synthesizer.pauseSpeaking(at: .word)
-            events.emit(SpeechEventName.backgroundPause, reason: SpeechEventReason.appPaused)
-            return
-        }
-
-        if !audio.hasBackgroundAudioEntitlement {
+        let modes = Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String]
+        if speaker.isSpeaking && modes?.contains("audio") != true {
             Logger.error(
-                "UIBackgroundModes has no 'audio' entry, so speech will stop once the app is "
-                    + "suspended. Add it, or call setBackgroundBehavior with "
-                    + "continueInBackground: false."
+                "Speech stops in the background: UIBackgroundModes has no 'audio' entry. Add it, "
+                    + "or call setBackgroundBehavior with continueInBackground: false."
             )
         }
-    }
-
-    private func handleWillTerminate() {
-        synthesizer.stopSpeaking(at: .immediate)
-        audio.deactivate()
-    }
-
-
-    /// Runs a validator, rejecting `invoke` with the typed code when it throws.
-    private func validated(_ validate: () throws -> Void, rejecting invoke: Invoke) -> Bool {
-        do {
-            try validate()
-            return true
-        } catch let error as TtsValidationError {
-            invoke.reject(error.rejection)
-            return false
-        } catch {
-            invoke.reject(error.localizedDescription)
-            return false
-        }
-    }
-
-    private func activatedSession(for invoke: Invoke) -> Bool {
-        guard let reason = audio.activate() else { return true }
-
-        events.emit(SpeechEventName.error, error: reason)
-        invoke.reject("AUDIO_SESSION_ERROR: \(reason)")
-        return false
     }
 }
 
 @_cdecl("init_plugin_tts")
-func initPlugin() -> Plugin {
+public func initPlugin() -> Plugin {
     TtsPlugin()
 }

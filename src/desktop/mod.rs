@@ -3,90 +3,67 @@ mod scale;
 mod utterance;
 mod voice;
 
+use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
 use tauri::{plugin::PluginApi, AppHandle, Runtime};
-use tts::{Features, Tts as Engine};
+use tts::{Tts as Engine, UtteranceId};
 
 use crate::models::*;
-use crate::validation::{ValidatedSpeakRequest, PITCH_RANGE, RATE_RANGE};
+use crate::validation::{named, ValidatedSpeakRequest, PITCH_RANGE, RATE_RANGE};
 use crate::{Error, Result};
 
 use events::EventEmitter;
-use utterance::UtteranceQueue;
-use voice::{unavailable_warning, VoiceCache};
+use utterance::Utterances;
+use voice::VoiceCache;
 
 pub fn init<R: Runtime, C: DeserializeOwned>(
     app: &AppHandle<R>,
     _api: PluginApi<R, C>,
 ) -> Result<Tts<R>> {
     let emitter = EventEmitter::new(app.clone());
-    let utterances = Arc::new(UtteranceQueue::default());
+    let utterances = Arc::new(Utterances::default());
 
     // A missing system synthesizer — most often no speech-dispatcher on Linux — must not
     // take the host application down with it.
-    let engine = match Engine::default() {
-        Ok(engine) => engine,
-        Err(e) => {
-            let reason = unavailable_reason(e);
-            log::warn!("TTS plugin loaded in a degraded state: {reason}");
-            return Ok(Tts::unavailable(emitter, utterances, reason));
-        }
-    };
-
-    let Features {
-        utterance_callbacks,
-        ..
-    } = engine.supported_features();
-
-    if utterance_callbacks {
-        register_callbacks(&engine, &emitter, &utterances);
-    } else {
-        log::warn!(
-            "TTS engine has no utterance callbacks; speech:start and speech:cancel are \
-             emitted from speak() and stop() instead, without real timing"
-        );
+    let engine = Engine::default().map_err(|e| {
+        let reason = unavailable_reason(e);
+        log::warn!("TTS plugin loaded in a degraded state: {reason}");
+        reason
+    });
+    if let Ok(engine) = &engine {
+        register_callbacks(engine, &emitter, &utterances);
     }
 
     Ok(Tts {
-        engine: Some(Mutex::new(engine)),
-        init_error: None,
+        default_voice: engine.as_ref().ok().and_then(voice::system_default),
+        engine: engine.map(Mutex::new),
         emitter,
         utterances,
         voices: VoiceCache::default(),
-        has_utterance_callbacks: utterance_callbacks,
+        _runtime: PhantomData,
     })
 }
 
-fn register_callbacks<R: Runtime>(
-    engine: &Engine,
-    emitter: &Arc<EventEmitter<R>>,
-    utterances: &Arc<UtteranceQueue>,
-) {
-    let (begin_emitter, begin_queue) = (Arc::clone(emitter), Arc::clone(utterances));
-    let (end_emitter, end_queue) = (Arc::clone(emitter), Arc::clone(utterances));
-    let (stop_emitter, stop_queue) = (Arc::clone(emitter), Arc::clone(utterances));
-
-    let registered = [
-        engine.on_utterance_begin(Some(Box::new(move |_| {
-            begin_emitter.emit(events::START, begin_queue.begin());
-        }))),
-        engine.on_utterance_end(Some(Box::new(move |_| {
-            end_emitter.emit(events::FINISH, end_queue.finish());
-        }))),
-        // An empty queue means stop() already drained it and reported the cancels itself,
-        // so staying quiet here is what keeps an utterance from being cancelled twice.
-        engine.on_utterance_stop(Some(Box::new(move |_| {
-            if let Some(id) = stop_queue.finish() {
-                stop_emitter.emit(events::CANCEL, Some(id));
+fn register_callbacks(engine: &Engine, emitter: &EventEmitter, utterances: &Arc<Utterances>) {
+    let reporter = |event: &'static str, is_news: fn(&Utterances, &str) -> bool| {
+        let (emitter, utterances) = (emitter.clone(), Arc::clone(utterances));
+        Some(Box::new(move |handle: UtteranceId| {
+            let id = utterances.id_of(&handle);
+            if is_news(&utterances, &id) {
+                emitter.emit(event, Some(id));
             }
-        }))),
-    ];
+        }) as Box<dyn FnMut(UtteranceId)>)
+    };
 
-    for result in registered {
-        if let Err(e) = result {
-            log::warn!("failed to register a TTS utterance callback: {e:?}");
+    for registered in [
+        engine.on_utterance_begin(reporter(events::START, Utterances::begin)),
+        engine.on_utterance_end(reporter(events::FINISH, Utterances::end)),
+        engine.on_utterance_stop(reporter(events::CANCEL, Utterances::end)),
+    ] {
+        if let Err(e) = registered {
+            log::warn!("this TTS engine does not report when speech starts and ends: {e:?}");
         }
     }
 }
@@ -106,145 +83,102 @@ fn unavailable_reason(e: tts::Error) -> String {
     format!("TTS engine unavailable: {e}")
 }
 
+/// Access to the TTS API.
 pub struct Tts<R: Runtime> {
-    engine: Option<Mutex<Engine>>,
-    /// Why the engine is missing, for the error every command returns in that state.
-    init_error: Option<String>,
-    emitter: Arc<EventEmitter<R>>,
-    utterances: Arc<UtteranceQueue>,
+    /// Or why there is none, which every command then answers with.
+    engine: std::result::Result<Mutex<Engine>, String>,
+    default_voice: Option<String>,
+    emitter: EventEmitter,
+    utterances: Arc<Utterances>,
     voices: VoiceCache,
-    has_utterance_callbacks: bool,
+    _runtime: PhantomData<fn() -> R>,
 }
 
 impl<R: Runtime> Tts<R> {
-    fn unavailable(
-        emitter: Arc<EventEmitter<R>>,
-        utterances: Arc<UtteranceQueue>,
-        reason: String,
-    ) -> Self {
-        Self {
-            engine: None,
-            init_error: Some(reason),
-            emitter,
-            utterances,
-            voices: VoiceCache::default(),
-            has_utterance_callbacks: false,
-        }
-    }
-
     fn with_engine<T>(&self, f: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T> {
-        let engine = self.engine.as_ref().ok_or_else(|| {
-            Error::OperationFailed(
-                self.init_error
-                    .clone()
-                    .unwrap_or_else(|| "TTS engine unavailable".to_string()),
-            )
-        })?;
+        let engine = self
+            .engine
+            .as_ref()
+            .map_err(|reason| Error::OperationFailed(reason.clone()))?;
         let mut engine = engine.lock().map_err(|_| Error::MutexPoisoned)?;
         f(&mut engine)
     }
 
     pub fn speak(&self, payload: SpeakRequest) -> Result<SpeakResponse> {
         let request = payload.validate()?;
-        let id = uuid::Uuid::now_v7().to_string();
 
-        let result = self.with_engine(|engine| {
-            let installed = self.installed_voices(engine)?;
-            let selected = voice::select(
-                &installed,
-                request.voice_id.as_deref(),
-                request.language.as_deref(),
-            );
+        self.with_engine(|engine| {
+            let warning = self.choose_voice(engine, &request)?;
+            apply_parameters(engine, &request);
+            if request.queue_mode == QueueMode::Flush {
+                self.silence(engine)?;
+            }
 
-            let warning = match selected {
-                Some(selected) => {
-                    set_engine_voice(engine, &selected.id);
-                    None
-                }
-                None => {
-                    unavailable_warning(request.voice_id.as_deref(), request.language.as_deref())
-                }
+            let handle = engine.speak(&request.text, false)?;
+            let utterance_id = handle.map(|handle| self.utterances.id_of(&handle));
+            let has_begun = match &utterance_id {
+                Some(id) => self.utterances.add(id.clone()),
+                // An engine without handles has no callbacks either, so it never says.
+                None => true,
             };
-
-            self.apply_parameters(engine, &request);
-
-            // Enqueue before speaking. Under `flush`, speak() stops the previous utterance
-            // and that stop fires the cancel callback; with this utterance already queued
-            // behind it, the cancel resolves to the utterance that was really cancelled no
-            // matter which side of the call the callback lands on.
-            self.utterances.push(id.clone());
-
-            if let Err(e) = engine.speak(&request.text, request.queue_mode != QueueMode::Add) {
-                self.utterances.forget(&id);
-                return Err(e.into());
+            if has_begun {
+                self.emitter.emit(events::START, utterance_id.clone());
             }
 
             Ok(SpeakResponse {
                 success: true,
                 warning,
-                utterance_id: Some(id.clone()),
+                utterance_id,
             })
-        });
-
-        match &result {
-            // With callbacks, speech:start comes from on_utterance_begin, which knows when
-            // the utterance really started. Without them this is the only chance to report.
-            Ok(_) if !self.has_utterance_callbacks => {
-                self.emitter.emit(events::START, Some(id));
-            }
-            Ok(_) => {}
-            Err(e) => self.emitter.emit_error(Some(id), e.to_string()),
-        }
-
-        result
+        })
+        .inspect_err(|e| self.emitter.emit_error(e.to_string()))
     }
 
-    fn apply_parameters(&self, engine: &mut Engine, request: &ValidatedSpeakRequest) {
-        // All three are set every time: the engine keeps whatever was last set, so skipping
-        // one leaks the previous utterance's value into this one.
-        let _ = engine.set_rate(scale::anchored_at_normal(
-            request.rate,
-            RATE_RANGE,
-            (engine.min_rate(), engine.normal_rate(), engine.max_rate()),
-        ));
-        let _ = engine.set_pitch(scale::anchored_at_normal(
-            request.pitch,
-            PITCH_RANGE,
-            (
-                engine.min_pitch(),
-                engine.normal_pitch(),
-                engine.max_pitch(),
-            ),
-        ));
-        let _ = engine.set_volume(scale::across_range(
-            request.volume,
-            engine.min_volume(),
-            engine.max_volume(),
-        ));
+    /// Points the engine at the voice the request asks for, or back at the system default:
+    /// the engine keeps whatever was set last. Returns a warning when that voice is missing.
+    fn choose_voice(
+        &self,
+        engine: &mut Engine,
+        request: &ValidatedSpeakRequest,
+    ) -> Result<Option<String>> {
+        let voice::Selection {
+            voice_id,
+            mut warning,
+        } = voice::select(
+            &self.installed_voices(engine)?,
+            request.voice_id.as_deref(),
+            request.language.as_deref(),
+        );
+
+        if let Some(id) = &voice_id {
+            if set_voice(engine, id) {
+                return Ok(warning);
+            }
+            // Removed since the voices were listed.
+            warning = Some(voice::voice_not_found(id));
+        }
+        if let Some(default) = &self.default_voice {
+            set_voice(engine, default);
+        }
+        Ok(warning)
+    }
+
+    fn silence(&self, engine: &mut Engine) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if !self.utterances.is_empty() {
+            wait_until_stoppable(engine);
+        }
+        engine.stop()?;
+
+        // Not every engine reports each utterance of a queue it was told to drop.
+        for id in self.utterances.drain() {
+            self.emitter.emit(events::CANCEL, Some(id));
+        }
+        Ok(())
     }
 
     pub fn stop(&self) -> Result<StopResponse> {
-        // Drain before stopping: a backend may fire the stop callback once for a whole queue
-        // rather than once per utterance, leaving the survivors to be mis-attributed later.
-        let cancelled = self.utterances.drain();
-
-        if let Err(e) = self.with_engine(|engine| {
-            engine.stop()?;
-            Ok(())
-        }) {
-            // Nothing stopped, so those utterances are still in flight and need their IDs.
-            self.utterances.restore(cancelled);
-            return Err(e);
-        }
-
-        for id in cancelled.iter().cloned() {
-            self.emitter.emit(events::CANCEL, Some(id));
-        }
-
-        if cancelled.is_empty() && !self.has_utterance_callbacks {
-            self.emitter.emit(events::CANCEL, None);
-        }
-
+        self.with_engine(|engine| self.silence(engine))?;
         Ok(StopResponse { success: true })
     }
 
@@ -252,7 +186,7 @@ impl<R: Runtime> Tts<R> {
         let voices = self.with_engine(|engine| self.installed_voices(engine))?;
 
         Ok(GetVoicesResponse {
-            voices: voice::filter_by_language(&voices, payload.language.as_deref()),
+            voices: voice::filter_by_language(&voices, named(&payload.language).as_deref()),
         })
     }
 
@@ -278,18 +212,15 @@ impl<R: Runtime> Tts<R> {
     pub fn is_speaking(&self) -> Result<IsSpeakingResponse> {
         self.with_engine(|engine| {
             Ok(IsSpeakingResponse {
-                speaking: engine.is_speaking()?,
+                // The engine only counts an utterance from the moment it starts.
+                speaking: !self.utterances.is_empty() || engine.is_speaking()?,
             })
         })
     }
 
     pub fn is_initialized(&self) -> Result<IsInitializedResponse> {
-        if self.engine.is_none() {
-            return Ok(IsInitializedResponse::default());
-        }
-
         Ok(IsInitializedResponse {
-            initialized: true,
+            initialized: self.engine.is_ok(),
             voice_count: self
                 .get_voices(GetVoicesRequest { language: None })
                 .map(|response| response.voices.len() as u32)
@@ -300,8 +231,16 @@ impl<R: Runtime> Tts<R> {
     pub fn preview_voice(&self, payload: PreviewVoiceRequest) -> Result<SpeakResponse> {
         payload.validate()?;
 
-        // speak() reports an unknown voice through `warning`, which passes straight through:
-        // a preview that silently used a different voice defeats the point of the call.
+        // Unlike speak(), no fallback: hearing this exact voice is the point of the call.
+        let installed = self.with_engine(|engine| self.installed_voices(engine))?;
+        if !installed.iter().any(|voice| voice.id == payload.voice_id) {
+            return Ok(SpeakResponse {
+                success: false,
+                warning: Some(format!("Voice '{}' not found", payload.voice_id)),
+                utterance_id: None,
+            });
+        }
+
         self.speak(SpeakRequest {
             text: payload.sample_text().to_string(),
             language: None,
@@ -332,14 +271,54 @@ impl<R: Runtime> Tts<R> {
 
 /// Selection happens over the cached voice list, but the engine only accepts its own voice
 /// type, so the chosen ID is resolved once more against the live list.
-fn set_engine_voice(engine: &mut Engine, id: &str) {
-    let native = engine
-        .voices()
-        .ok()
-        .and_then(|voices| voices.into_iter().find(|voice| voice.id() == id));
+fn set_voice(engine: &mut Engine, id: &str) -> bool {
+    let voices = engine.voices().unwrap_or_default();
+    voices
+        .iter()
+        .find(|voice| voice.id() == id)
+        .is_some_and(|voice| engine.set_voice(voice).is_ok())
+}
 
-    if let Some(native) = native {
-        let _ = engine.set_voice(&native);
+fn apply_parameters(engine: &mut Engine, request: &ValidatedSpeakRequest) {
+    // AVFoundation's rate ends at 1.0; the engine reports 2.0, which sounds the same.
+    let max_rate = if cfg!(target_os = "macos") {
+        1.0
+    } else {
+        engine.max_rate()
+    };
+
+    // All three are set every time: the engine keeps whatever was last set, so skipping
+    // one leaks the previous utterance's value into this one.
+    let _ = engine.set_rate(scale::anchored_at_normal(
+        request.rate,
+        RATE_RANGE,
+        (engine.min_rate(), engine.normal_rate(), max_rate),
+    ));
+    let _ = engine.set_pitch(scale::anchored_at_normal(
+        request.pitch,
+        PITCH_RANGE,
+        (
+            engine.min_pitch(),
+            engine.normal_pitch(),
+            engine.max_pitch(),
+        ),
+    ));
+    let _ = engine.set_volume(scale::across_range(
+        request.volume,
+        engine.min_volume(),
+        engine.max_volume(),
+    ));
+}
+
+/// `AVSpeechSynthesizer` ignores a stop until it starts on what it was handed, which takes it
+/// 2 to 15 ms. Without this wait, the utterance that was just stopped or replaced is spoken.
+#[cfg(target_os = "macos")]
+fn wait_until_stoppable(engine: &Engine) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while !engine.is_speaking().unwrap_or(true) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 

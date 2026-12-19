@@ -61,8 +61,8 @@ export interface SpeechEvent {
   id?: string;
   /** Set on `speech:error`. */
   error?: string;
-  /** Set on `speech:cancel` on Android. */
+  /** Set on `speech:cancel` on mobile: whether some of it was heard. */
   interrupted?: boolean;
-  /** Why an automatic event fired, e.g. `audio_focus_lost`, `route_change`. */
+  /** Why the system interfered, e.g. `audio_focus_lost` or `route_change`. */
   reason?: string;
 }

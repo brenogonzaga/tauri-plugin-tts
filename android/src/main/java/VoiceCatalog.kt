@@ -3,6 +3,18 @@ package com.tts
 import android.speech.tts.TextToSpeech
 import android.speech.tts.Voice
 
+/** The voice an utterance is spoken with. */
+sealed interface VoiceChoice {
+    data object Default : VoiceChoice
+    data class ById(val id: String) : VoiceChoice
+
+    /** Whichever voice the user prefers for that language. */
+    data class ByLanguage(val tag: String) : VoiceChoice
+}
+
+/** [warning] is set when [voice] is not the one that was asked for. */
+data class Selection(val voice: VoiceChoice, val warning: String? = null)
+
 /**
  * One installed voice, decoupled from [android.speech.tts.Voice] so the selection and
  * filtering rules can be exercised without the Android framework.
@@ -13,20 +25,18 @@ data class VoiceInfo(
     val displayLanguage: String,
     val displayCountry: String,
     val requiresNetwork: Boolean,
-    val languageAvailable: Boolean,
     val features: Set<String> = emptySet(),
 ) {
     /**
      * Whether this voice can actually speak on this device.
      *
-     * Network voices always can. Local ones are excluded when the language data is missing,
-     * when the engine flags them as not installed, or when they are Google TTS
-     * "-language" routing stubs — those report as local and high quality, but `speak()`
-     * fails silently with no callbacks when the pack is not downloaded.
+     * Network voices always can. Local ones are excluded when the engine flags them as not
+     * installed, or when they are Google TTS "-language" routing stubs — those report as
+     * local and high quality, but `speak()` fails silently with no callbacks when the pack is
+     * not downloaded.
      */
     fun isUsable(): Boolean = when {
         requiresNetwork -> true
-        !languageAvailable -> false
         features.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) -> false
         id.endsWith("-language") -> false
         else -> true
@@ -63,6 +73,17 @@ data class VoiceInfo(
                 if (word == word.lowercase()) word.replaceFirstChar(Char::uppercaseChar) else word
             }
             .ifBlank { null }
+
+    companion object {
+        fun from(voice: Voice): VoiceInfo = VoiceInfo(
+            id = voice.name,
+            languageTag = voice.locale.toLanguageTag(),
+            displayLanguage = voice.locale.displayLanguage,
+            displayCountry = voice.locale.displayCountry,
+            requiresNetwork = voice.isNetworkConnectionRequired,
+            features = voice.features.orEmpty(),
+        )
+    }
 }
 
 private fun String.removePrefixIgnoringCase(prefix: String): String =
@@ -74,24 +95,14 @@ private fun String.removeSuffixIgnoringCase(suffix: String): String =
 /** Selection, filtering and ordering of installed voices. */
 object VoiceCatalog {
 
-    fun from(voice: Voice, engine: TextToSpeech): VoiceInfo = VoiceInfo(
-        id = voice.name,
-        languageTag = voice.locale.toLanguageTag(),
-        displayLanguage = voice.locale.displayLanguage,
-        displayCountry = voice.locale.country.takeIf { it.isNotEmpty() }
-            ?.let { voice.locale.displayCountry }
-            .orEmpty(),
-        requiresNetwork = voice.isNetworkConnectionRequired,
-        languageAvailable = engine.isLanguageAvailable(voice.locale) >= TextToSpeech.LANG_AVAILABLE,
-        features = voice.features.orEmpty(),
-    )
-
     /**
-     * Whether [filter] is a locale prefix of [languageTag]: both "pt" and "pt-BR" match a
-     * "pt-BR" voice, while "US" does not match "en-US".
+     * Whether [filter] names [languageTag] or one of its parents: both "pt" and "pt-BR" match
+     * a "pt-BR" voice, while "US" does not match "en-US" and "fi" does not match "fil-PH".
      */
     fun languageMatches(languageTag: String, filter: String): Boolean =
-        languageTag.lowercase().startsWith(filter.lowercase())
+        "${normalized(languageTag)}-".startsWith("${normalized(filter)}-")
+
+    private fun normalized(tag: String): String = tag.lowercase().replace('_', '-')
 
     /**
      * The voices to show for [filter]: usable ones only, local before network, deduplicated
@@ -110,20 +121,30 @@ object VoiceCatalog {
             )
             .distinctBy { it.id }
 
-    /**
-     * The best local voice for a voice ID the engine no longer knows, matched on the ID's
-     * language prefix. Returns null when nothing comparable is installed.
-     */
-    fun fallbackFor(voices: Collection<VoiceInfo>, missingId: String): VoiceInfo? {
-        val parts = missingId.split("-")
-        val prefix = if (parts.size >= 2) "${parts[0]}-${parts[1]}" else parts[0]
-
-        return voices.firstOrNull {
-            !it.requiresNetwork && languageMatches(it.languageTag, prefix)
+    /** The voice a request asks for: an explicit ID wins over a language. */
+    fun choose(voices: Collection<VoiceInfo>, voiceId: String?, language: String?): Selection {
+        if (voiceId == null) {
+            return Selection(language?.let(VoiceChoice::ByLanguage) ?: VoiceChoice.Default)
         }
+
+        val usable = voices.filter { it.isUsable() }
+        if (usable.any { it.id == voiceId }) return Selection(VoiceChoice.ById(voiceId))
+
+        val substitute = substituteFor(usable, language ?: languageOf(voiceId))
+            ?: return Selection(
+                VoiceChoice.Default,
+                "Voice '$voiceId' not found, using the default voice",
+            )
+        return Selection(
+            VoiceChoice.ById(substitute.id),
+            "Voice '$voiceId' not found, using '${substitute.id}' instead",
+        )
     }
 
-    /** The voice to use when none was requested and the engine has none set. */
-    fun defaultVoice(voices: Collection<VoiceInfo>): VoiceInfo? =
-        voices.filter { !it.requiresNetwork }.minByOrNull { it.languageTag }
+    private fun substituteFor(voices: Collection<VoiceInfo>, language: String): VoiceInfo? =
+        voices.firstOrNull { !it.requiresNetwork && languageMatches(it.languageTag, language) }
+
+    /** Android's voice IDs start with their locale: `pt-br-x-afs-local`. */
+    private fun languageOf(voiceId: String): String =
+        voiceId.split("-").take(2).joinToString("-")
 }

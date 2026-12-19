@@ -16,9 +16,9 @@ pub use validation::{
 };
 
 #[cfg(desktop)]
-use desktop::Tts;
+pub use desktop::Tts;
 #[cfg(mobile)]
-use mobile::Tts;
+pub use mobile::Tts;
 
 use tauri::{
     plugin::{Builder, TauriPlugin},
@@ -36,6 +36,7 @@ impl<R: Runtime, T: Manager<R>> TtsExt<R> for T {
     }
 }
 
+/// Initializes the plugin.
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("tts")
         .invoke_handler(tauri::generate_handler![

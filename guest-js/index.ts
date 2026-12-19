@@ -29,27 +29,29 @@ function finiteOr(value: number | null | undefined, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-let relayRegistration: Promise<void> | null = null;
+let lastCommand: Promise<unknown> = Promise.resolve();
 
 /**
- * Registers the native event relay exactly once per page load. On mobile this hands a
- * channel to the native plugin; on desktop it resolves immediately.
+ * Sends a command that changes playback once the previous one was answered. The backend
+ * handles commands concurrently, so without this two `speak()` calls in a row could overtake
+ * each other.
  */
-function ensureRelayRegistered(): Promise<void> {
-  relayRegistration ??= invoke<void>("plugin:tts|register_listener").catch(
-    (error) => {
-      relayRegistration = null;
-      throw error;
-    },
-  );
-  return relayRegistration;
+function inOrder<T>(
+  command: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  const send = () => invoke<T>(`plugin:tts|${command}`, args);
+  const answer = lastCommand.then(send, send);
+  lastCommand = answer;
+  return answer;
 }
 
 /**
  * Speaks `text`, resolving once the engine accepts the utterance.
  *
- * Check `warning` on the result: an uninstalled voice still speaks, using the system
- * default. Use `utteranceId` to match this call against its lifecycle events.
+ * Check `warning` on the result: when a voice is not installed, another one speaks, of the
+ * same `language` if the request names it. Use `utteranceId` to match this call against its
+ * lifecycle events. Calls take effect in the order they were made, awaited or not.
  *
  * @throws A {@link TtsError} if validation fails or the engine refuses the request.
  *
@@ -63,7 +65,7 @@ function ensureRelayRegistered(): Promise<void> {
  * ```
  */
 export async function speak(options: SpeakOptions): Promise<SpeakResponse> {
-  return invoke<SpeakResponse>("plugin:tts|speak", {
+  return inOrder<SpeakResponse>("speak", {
     payload: {
       text: options.text,
       language: options.language ?? null,
@@ -78,7 +80,7 @@ export async function speak(options: SpeakOptions): Promise<SpeakResponse> {
 
 /** Stops the current utterance and clears anything queued behind it. */
 export async function stop(): Promise<void> {
-  await invoke("plugin:tts|stop");
+  await inOrder("stop");
 }
 
 /**
@@ -101,7 +103,7 @@ export async function getVoices(language?: string): Promise<Voice[]> {
 export async function previewVoice(
   options: PreviewVoiceOptions,
 ): Promise<SpeakResponse> {
-  return invoke<SpeakResponse>("plugin:tts|preview_voice", {
+  return inOrder<SpeakResponse>("preview_voice", {
     payload: {
       voiceId: options.voiceId,
       text: options.text ?? null,
@@ -109,6 +111,7 @@ export async function previewVoice(
   });
 }
 
+/** Whether something is being spoken, is paused or waits in the queue. */
 export async function isSpeaking(): Promise<boolean> {
   const { speaking } = await invoke<{ speaking: boolean }>(
     "plugin:tts|is_speaking",
@@ -141,15 +144,16 @@ export async function isInitialized(): Promise<{
 
 /**
  * Pauses the current utterance. iOS only; desktop and Android resolve with
- * `success: false` and a `reason`, since neither engine can pause.
+ * `success: false` and a `reason`, since neither engine can pause. So does iOS when there is
+ * nothing to pause.
  */
 export async function pauseSpeaking(): Promise<PauseResumeResponse> {
-  return invoke<PauseResumeResponse>("plugin:tts|pause_speaking");
+  return inOrder<PauseResumeResponse>("pause_speaking");
 }
 
 /** Resumes a paused utterance. iOS only — see {@link pauseSpeaking}. */
 export async function resumeSpeaking(): Promise<PauseResumeResponse> {
-  return invoke<PauseResumeResponse>("plugin:tts|resume_speaking");
+  return inOrder<PauseResumeResponse>("resume_speaking");
 }
 
 /**
@@ -180,7 +184,6 @@ export async function onSpeechEvent(
   eventType: SpeechEventType,
   handler: (event: SpeechEvent) => void,
 ): Promise<UnlistenFn> {
-  await ensureRelayRegistered();
   return listen<SpeechEvent>(`tts://${eventType}`, (event) =>
     handler(event.payload),
   );
