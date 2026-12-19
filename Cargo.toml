@@ -9,7 +9,7 @@ license = "MIT"
 repository = "https://github.com/brenogonzaga/tauri-plugin-tts"
 homepage = "https://github.com/brenogonzaga/tauri-plugin-tts"
 documentation = "https://docs.rs/tauri-plugin-tts"
-exclude = ["/examples", "/dist-js", "/guest-js", "/node_modules"]
+exclude = ["/.github", "/examples", "/dist-js", "/guest-js", "/node_modules"]
 links = "tauri-plugin-tts"
 keywords = [
     "tauri",

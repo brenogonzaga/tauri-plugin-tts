@@ -1,5 +1,6 @@
 # Tauri Plugin TTS (Text-to-Speech)
 
+[![CI](https://img.shields.io/github/actions/workflow/status/brenogonzaga/tauri-plugin-tts/ci.yml?branch=main&style=flat-square&logo=github&label=CI)](https://github.com/brenogonzaga/tauri-plugin-tts/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/tauri-plugin-tts?style=flat-square&color=blue&logo=rust)](https://crates.io/crates/tauri-plugin-tts)
 [![npm](https://img.shields.io/npm/v/tauri-plugin-tts-api?style=flat-square&color=red&logo=npm)](https://www.npmjs.com/package/tauri-plugin-tts-api)
 [![Documentation](https://img.shields.io/docsrs/tauri-plugin-tts?style=flat-square&logo=docs.rs)](https://docs.rs/tauri-plugin-tts)
@@ -287,6 +288,7 @@ they are not supported.
 
 ## 🛠️ Troubleshooting
 
+- **Linux build**: requires the development packages of Speech Dispatcher and Clang (`sudo apt install libspeechd-dev libclang-dev`).
 - **Linux "Speech Dispatcher not available"**: Install the daemon with `sudo apt install speech-dispatcher` or `sudo dnf install speech-dispatcher`. The app starts without it, and `isInitialized()` reports `false`.
 - **Android "There is no working text-to-speech engine on this device"**: Install one, such as Speech Services by Google. The plugin looks again on the next call, without a restart.
 - **Android: a voice is missing**: Download it under **Settings → Accessibility → Text-to-speech output**. Only voices that can speak right now are listed. The ones named *Network* need a connection.
