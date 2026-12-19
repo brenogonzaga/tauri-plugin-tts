@@ -3,6 +3,30 @@ import XCTest
 
 @testable import TtsCore
 
+/// Counts the words on their way to the engine, which has no use for them.
+private final class Listener: NSObject, AVSpeechSynthesizerDelegate {
+    private let engine: SystemSpeechEngine
+    private(set) var words = 0
+
+    init(to engine: SystemSpeechEngine) {
+        self.engine = engine
+        super.init()
+        engine.synthesizer.delegate = self
+    }
+
+    func speechSynthesizer(
+        _: AVSpeechSynthesizer, willSpeakRangeOfSpeechString _: NSRange, utterance _: AVSpeechUtterance
+    ) {
+        words += 1
+    }
+
+    override func responds(to selector: Selector!) -> Bool {
+        super.responds(to: selector) || engine.responds(to: selector)
+    }
+
+    override func forwardingTarget(for _: Selector!) -> Any? { engine }
+}
+
 /// With the synthesizer of the host, which is as hard of hearing as the one on iOS.
 final class SystemSpeechEngineTests: XCTestCase, SpeechEngineDelegate {
     private let engine = SystemSpeechEngine(queue: .main)
@@ -51,13 +75,19 @@ final class SystemSpeechEngineTests: XCTestCase, SpeechEngineDelegate {
     }
 
     func testAnUtteranceStoppedRightAwayIsSilent() throws {
+        let listener = Listener(to: engine)
+        say()
+        try wait { self.events.last == .finish }
+        XCTAssertGreaterThan(listener.words, 3)
+
+        events = []
         say()
         engine.stop()
         try wait(seconds: 1) { self.events.last == .finish || self.events.last == .cancel }
-        // It can take a moment longer to say so itself.
-        let end = Date()
-        try wait { !self.engine.synthesizer.isSpeaking }
-        XCTAssertLessThan(Date().timeIntervalSince(end), 0.5)
+        // Not `isSpeaking`, which stays true for good on macOS 26.
+        let words = listener.words
+        pass(2)
+        XCTAssertEqual(listener.words, words)
     }
 
     func testAnUtterancePausedRightAwayStaysPaused() throws {
